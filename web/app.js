@@ -30,7 +30,7 @@ async function call(method, path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && path !== '/v1/session') { me = null; route(); throw new Error('signed out'); }
+  if (res.status === 401 && path !== '/v1/session') { const was = me; me = null; if (was) route(); throw new Error('signed out'); }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
@@ -58,21 +58,92 @@ function linkify(text) {
 
 // ---- sign in
 
-function loginView(error) {
+let methods = null;
+async function loginView(error) {
+  methods ??= await call('GET', '/v1/auth-methods').catch(() => ({ token: true, sso: null }));
+  const route = location.hash.replace(/^#/, '') || '/';
+  const back = route.startsWith('/signin-failed/') ? '/' : route;
   const input = h('input', { type: 'password', placeholder: 'dk_…', autocomplete: 'off', 'aria-label': 'Your docket token' });
   const err = h('p.error', {}, error ?? '');
   const go = async (ev) => {
     ev.preventDefault();
-    try { me = await call('POST', '/v1/session', { token: input.value.trim() }); input.value = ''; start(); } catch (e) { err.textContent = e.message; }
+    try { me = await call('POST', '/v1/session', { token: input.value.trim() }); input.value = ''; if (location.hash.startsWith('#/signin-failed/')) location.hash = '#/'; start(); } catch (e) { err.textContent = e.message; }
   };
+  const sso = methods.sso && h('a.button.primary', { href: `${methods.sso.url}?next=${encodeURIComponent(back)}` }, `Sign in with ${methods.sso.label}`);
   render(h('form.login.card', { onsubmit: go },
     h('h1', {}, 'Sign in'),
-    h('p.sub', {}, 'Paste your docket token. The page keeps a session, not the token.'),
-    input, err,
-    h('button.primary', { type: 'submit' }, 'Sign in'),
-    h('p.note', {}, 'No token? Ask whoever runs the server: docket token add <you> --human'),
+    route.startsWith('/cli-auth') ? h('p.sub', {}, 'A docket command line on this computer is waiting for you to sign in.') : null,
+    sso, err.textContent && sso ? err : null,
+    h('details', { open: !sso }, h('summary', {}, sso ? 'Or use a token' : 'Use your token'),
+      h('p.sub', {}, 'Paste your docket token. The page keeps a session, not the token.'),
+      input, sso ? null : err,
+      h('button' + (sso ? '' : '.primary'), { type: 'submit' }, 'Sign in'),
+      sso ? null : h('p.note', {}, 'No token? Ask whoever runs the server: docket token add <you> --human')),
   ));
-  input.focus();
+  if (!sso) input.focus();
+}
+
+// ---- command-line sign-in: the docket CLI on this computer is listening on 127.0.0.1 for a one-time code
+
+async function cliAuthView(query) {
+  const p = new URLSearchParams(query);
+  const ask = { port: p.get('port'), state: p.get('state'), challenge: p.get('challenge'), agent: p.get('agent') || null, session: p.get('session') === '1', paths: p.get('paths') || null, maxLines: p.get('maxLines') || null, days: p.get('days') || null };
+  const go = async () => {
+    const r = await call('POST', '/v1/cli-auth', ask);
+    render(h('div.card', {}, h('h1', {}, 'Signed in'), h('p', {}, `${r.kind === 'agent' ? `A token for ${r.name}` : 'Your token'} is on its way to the command line. You can close this tab.`)));
+    location.replace(r.redirect);
+  };
+  // No question to answer: the code can only reach this computer, and only the program that asked can use it.
+  return go();
+}
+
+// ---- tokens: agents' tokens you issued (paste one into a remote agent's secret settings), and your own
+
+async function tokensView(fresh) {
+  const { tokens } = await call('GET', '/v1/tokens');
+  const err = h('p.error');
+  const f = {
+    name: h('input', { name: 'name', required: true, placeholder: 'e.g. claude-cloud', autocomplete: 'off' }),
+    paths: h('input', { name: 'paths', placeholder: "optional, e.g. src/**, docs/**" }),
+    maxLines: h('input', { name: 'maxLines', type: 'number', min: 1, placeholder: 'optional' }),
+    days: h('input', { name: 'days', type: 'number', min: 1, max: 365, value: 30 }),
+  };
+  const issue = async (ev) => {
+    ev.preventDefault();
+    try {
+      const t = await call('POST', '/v1/tokens', { name: f.name.value.trim(), paths: f.paths.value, maxLines: f.maxLines.value || null, days: Number(f.days.value) });
+      await tokensView(t);
+    } catch (e) { err.textContent = e.message; }
+  };
+  const revoke = (t) => async (ev) => {
+    if (!confirm(`Revoke ${t.name}'s token ${t.id}? Whatever uses it stops working at once.`)) return;
+    ev.target.disabled = true;
+    try { await call('POST', `/v1/tokens/${t.id}/revoke`, {}); await tokensView(); } catch (e) { err.textContent = e.message; ev.target.disabled = false; }
+  };
+  render(
+    h('h1', {}, 'Tokens'),
+    fresh ? h('div.card.fresh', {},
+      h('h2', {}, `Token for ${fresh.name}`),
+      h('p', {}, 'Shown once. Paste it into the remote agent\'s secret or credential form, with the server address:'),
+      h('pre.secret', {}, `DOCKET_URL=${location.origin}\nDOCKET_TOKEN=${fresh.token}`),
+      h('p.note', {}, `Expires ${new Date(fresh.expiresAt).toLocaleDateString()}. An agent on your own computer does not need this: run docket login ${location.origin} --agent <name> there.`)) : null,
+    h('form.card', { onsubmit: issue },
+      h('h2', {}, 'Issue a token for a remote agent'),
+      h('label', {}, 'Agent name', f.name),
+      h('label', {}, 'Paths it may change', f.paths),
+      h('label', {}, 'Max lines per change', f.maxLines),
+      h('label', {}, 'Days until it expires', f.days),
+      h('button.primary', { type: 'submit' }, 'Issue'), err),
+    h('table.tokens', {},
+      h('thead', {}, h('tr', {}, ['Name', 'Kind', 'Limits', 'Issued by', 'Expires', ''].map((x) => h('th', {}, x)))),
+      h('tbody', {}, tokens.map((t) => h('tr', {},
+        h('td', {}, t.name, t.label ? h('span.note', {}, ` ${t.label}`) : null),
+        h('td', {}, t.owner ? 'owner' : t.kind),
+        h('td', {}, [t.paths ? t.paths.join(', ') : 'all paths', t.maxLines ? `, ${t.maxLines} lines` : ''].join('')),
+        h('td', {}, t.issuedBy ?? 'server'),
+        h('td', {}, t.expiresAt ? new Date(t.expiresAt).toLocaleDateString() : 'never'),
+        h('td', {}, h('button.danger.small', { type: 'button', onclick: revoke(t) }, 'Revoke')))))),
+  );
 }
 
 // ---- inbox
@@ -212,10 +283,13 @@ function actions(a) {
 // ---- routing and live updates
 
 async function route() {
-  if (!me) return loginView();
   const hash = location.hash.replace(/^#/, '') || '/';
   let m;
+  if ((m = hash.match(/^\/signin-failed\/(.*)$/))) { if (!me) return loginView(decodeURIComponent(m[1])); location.hash = '#/'; return; }
+  if (!me) return loginView();
   try {
+    if ((m = hash.match(/^\/cli-auth\?(.*)$/))) return await cliAuthView(m[1]);
+    if (hash === '/tokens') return await tokensView();
     if ((m = hash.match(/^\/attempt\/([0-9a-f]{6})$/))) await attemptView(m[1]);
     else if ((m = hash.match(/^\/intent\/([0-9a-f]{6})$/))) await intentView(m[1]);
     else if (hash === '/log') await logView();
@@ -235,7 +309,9 @@ async function listen() {
       const fresh = r.events.length > 0;
       seq = r.seq;
       // Don't redraw under someone typing a reason.
-      if (fresh && !(document.activeElement && document.activeElement.tagName === 'TEXTAREA')) route();
+      // Don't redraw pages with forms or a token shown once.
+      const still = /^#\/(tokens|cli-auth)/.test(location.hash);
+      if (fresh && !still && !(document.activeElement && document.activeElement.tagName === 'TEXTAREA')) route();
     } catch { await new Promise((ok) => setTimeout(ok, 5000)); }
   }
   listening = false;
@@ -259,5 +335,5 @@ $('#logout').addEventListener('click', async () => {
 window.addEventListener('hashchange', route);
 
 (async () => {
-  try { me = await call('GET', '/v1/whoami'); start(); } catch { loginView(); }
+  try { me = await call('GET', '/v1/whoami'); start(); } catch { if (!me) route(); }
 })();

@@ -1,12 +1,13 @@
 import { createServer } from 'node:http';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync as readStatic } from 'node:fs';
 import { makeNotifier } from './notify.js';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, run } from './git.js';
 import { Engine, DocketError, ACTIVE } from './engine.js';
-import { identify, identifyHash, tokenHash } from './auth.js';
+import { identify, identifyHash, tokenHash, issueToken, checkGrant, revokeToken, listTokens, pruneTokens } from './auth.js';
+import { Oidc, oidcConfigFromEnv, matches } from './oidc.js';
 import { NAME } from './name.js';
 
 // docket serve: one process per repository, on any machine that can push to it. It keeps a bare mirror, owns all docket
@@ -68,7 +69,7 @@ const ID = /^[0-9a-f]{6}$/;
 export async function startServer({
   dataDir, url, port = 8788, host = '127.0.0.1', everyMs = 5000, now = () => Date.now(), log = () => {},
   publicUrl = process.env.DOCKET_PUBLIC_URL ?? null, slackWebhook = process.env.DOCKET_SLACK_WEBHOOK ?? null,
-  notifyEvents = process.env.DOCKET_NOTIFY_EVENTS ?? null,
+  notifyEvents = process.env.DOCKET_NOTIFY_EVENTS ?? null, oidc = oidcConfigFromEnv(),
 }) {
   const cwd = initData({ dataDir, url });
   let notify = () => {};
@@ -88,9 +89,16 @@ export async function startServer({
     const sid = cookieOf(req);
     const s = sid && sessions.get(sid);
     if (!s || s.expires < Date.now()) { if (sid) sessions.delete(sid); return null; }
+    if (s.sso) return s.sso;
     const id = identifyHash(dataDir, s.hash);
     if (!id) { sessions.delete(sid); return null; }
     return id;
+  };
+  const newSession = (req, res, data) => {
+    for (const [k, v] of sessions) if (v.expires < Date.now()) sessions.delete(k);
+    const sid = randomBytes(32).toString('base64url');
+    sessions.set(sid, { ...data, expires: Date.now() + SESSION_MS });
+    res.setHeader('Set-Cookie', `docket_session=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MS / 1000}${secure(req) ? '; Secure' : ''}`);
   };
   const who = (req) => {
     const bearer = String(req.headers.authorization ?? '').match(/^Bearer\s+(\S+)$/i)?.[1];
@@ -102,22 +110,79 @@ export async function startServer({
     try { return new URL(String(req.headers.origin ?? '')).host === req.headers.host; } catch { return false; }
   };
   const attemptsLeft = new Map(); // sign-in attempts per address, per minute
-  async function signIn(req, res) {
-    if (!sameOrigin(req)) throw new DocketError(403, 'sign in from the docket page');
+  const limit = (req, n = 10) => {
     const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
     const slot = attemptsLeft.get(ip);
     const t = Date.now();
-    if (slot && slot.until > t && slot.n >= 10) throw new DocketError(429, 'too many sign-in attempts: wait a minute');
+    if (slot && slot.until > t && slot.n >= n) throw new DocketError(429, 'too many sign-in attempts: wait a minute');
     attemptsLeft.set(ip, slot && slot.until > t ? { ...slot, n: slot.n + 1 } : { until: t + 60_000, n: 1 });
+  };
+  async function signIn(req, res) {
+    if (!sameOrigin(req)) throw new DocketError(403, 'sign in from the docket page');
+    limit(req);
     const b = await bodyOf(req);
     const by = identify(dataDir, b.token);
     if (!by) throw new DocketError(401, 'that token is not valid here');
     if (by.kind !== 'human') throw new DocketError(403, 'agent tokens use the API, not the web page');
-    const sid = randomBytes(32).toString('base64url');
-    sessions.set(sid, { hash: tokenHash(b.token), expires: Date.now() + SESSION_MS });
-    res.setHeader('Set-Cookie', `docket_session=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MS / 1000}${secure(req) ? '; Secure' : ''}`);
+    newSession(req, res, { hash: tokenHash(b.token) });
     return send(res, 200, { ...by, repo: label });
   }
+
+  // Single sign-on (OpenID Connect: Microsoft Entra ID, Okta, Google...). A person who signs in gets a session; tokens
+  // for their agents and their own command line are issued from the page and expire.
+  const sso = oidc ? new Oidc(oidc, { redirectUri: publicUrl ? `${publicUrl.replace(/\/+$/, '')}/auth/callback` : null, now }) : null;
+  const peopleFile = join(dataDir, 'people.json');
+  /** The docket name for an email: stable once given, never an agent's name, never another person's. */
+  const nameFor = (person) => {
+    let people = {};
+    try { people = JSON.parse(readFileSync(peopleFile, 'utf8')); } catch { /* first one */ }
+    if (people[person.email]) return people[person.email];
+    const taken = new Set([...Object.values(people), ...listTokens(dataDir).filter((t) => t.kind === 'agent' || (t.email && t.email !== person.email)).map((t) => t.name)]);
+    let name = person.name;
+    for (let i = 2; taken.has(name); i++) name = `${person.name.slice(0, 60)}-${i}`;
+    people[person.email] = name;
+    writeFileSync(peopleFile, JSON.stringify(people, null, 2) + '\n', { mode: 0o600 });
+    return name;
+  };
+  const readCookie = (req, k) => String(req.headers.cookie ?? '').split(/;\s*/).map((c) => c.split('=')).find(([n]) => n === k)?.[1];
+  const redirect = (res, to, cookies = []) => { res.writeHead(302, { Location: to, 'Set-Cookie': cookies, 'Cache-Control': 'no-store' }); res.end(); };
+
+  async function auth(req, res, path, q) {
+    if (!sso) throw new DocketError(404, 'single sign-on is not set up on this server (DOCKET_OIDC_ISSUER)');
+    const sec = secure(req) ? '; Secure' : '';
+    if (path === '/auth/login') {
+      limit(req, 30);
+      const { url, state } = await sso.start(q.get('next') || '/');
+      // Lax, not Strict: the provider sends the browser back here from its own site.
+      return redirect(res, url, [`docket_oidc=${state}; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=600${sec}`]);
+    }
+    if (path === '/auth/callback') {
+      const clear = `docket_oidc=; Path=/auth; HttpOnly; SameSite=Lax; Max-Age=0${sec}`;
+      const fail = (msg) => redirect(res, `/#/signin-failed/${encodeURIComponent(msg)}`, [clear]);
+      if (q.get('error')) return fail(q.get('error_description') || q.get('error'));
+      let r;
+      try { r = await sso.finish({ code: q.get('code'), state: q.get('state'), cookieState: readCookie(req, 'docket_oidc') }); } catch (e) { log(`sign-in refused: ${e.message}`); return fail(e.message); }
+      const { person, next } = r;
+      if (oidc.allow.length && !matches(person, oidc.allow)) { log(`sign-in refused: ${person.email} is not allowed`); return fail(`${person.email} may not use this docket: ask whoever runs it`); }
+      const name = nameFor(person);
+      const owner = matches(person, oidc.owners) || listTokens(dataDir).some((t) => t.name === name && t.kind === 'human' && t.owner && (!t.expiresAt || t.expiresAt > Date.now()));
+      const by = { name, kind: 'human', owner, paths: null, maxLines: null, email: person.email, via: 'sso' };
+      newSession(req, res, { sso: by });
+      const cookie = res.getHeader('Set-Cookie');
+      log(`${name} (${person.email}) signed in${owner ? ' as an owner' : ''}`);
+      return redirect(res, next.startsWith('/#') ? next : `/#${next}`, [cookie, clear]);
+    }
+    throw new DocketError(404, 'no such endpoint');
+  }
+
+  // Command-line sign-in: `docket login <url>` (or `--agent <name>`) listens on 127.0.0.1, opens the browser on the page,
+  // and the page, where the person is signed in, sends a one-time code back to that port. The CLI trades the code and
+  // its PKCE verifier for a token. A link someone else sent you can only deliver a code to your own machine, and the code
+  // is useless without the verifier the CLI kept, so tokens are issued without a click: an agent's MCP server signs itself
+  // in through the person's single sign-on, and if the browser is already signed in, nobody has to do anything.
+  const cliCodes = new Map(); // code -> { challenge, grant, expires }
+  const tokenView = ({ hash: _h, ...t }) => t;
+  const canIssue = (by) => by.kind === 'human';
 
   async function api(req, res, path, q) {
     if (req.method === 'POST' && !/^application\/json\b/i.test(String(req.headers['content-type'] ?? ''))) throw new DocketError(415, 'send JSON');
@@ -128,6 +193,20 @@ export async function startServer({
       res.setHeader('Set-Cookie', 'docket_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
       return send(res, 200, { ok: true });
     }
+    if (req.method === 'POST' && path === '/v1/cli-auth/token') {
+      limit(req, 30);
+      const b = await bodyOf(req);
+      const c = cliCodes.get(String(b.code ?? ''));
+      cliCodes.delete(String(b.code ?? ''));
+      if (!c || c.expires < Date.now()) throw new DocketError(400, 'that sign-in code expired or was used: run docket login again');
+      if (createHash('sha256').update(String(b.verifier ?? '')).digest('base64url') !== c.challenge) throw new DocketError(400, 'that sign-in code was not issued to this program');
+      const g = c.grant;
+      let t;
+      try { t = issueToken(dataDir, g); } catch (e) { throw new DocketError(400, e.message); }
+      engine.emit('token-issued', { by: g.issuedBy, name: t.name, kind: t.kind, token: t.id, expiresAt: t.expiresAt, paths: t.paths, label: t.label });
+      return send(res, 201, { token: t.token, name: t.name, kind: t.kind, owner: t.owner, expiresAt: t.expiresAt, repo: label });
+    }
+    if (path === '/v1/auth-methods' && req.method === 'GET') return send(res, 200, { token: true, sso: sso ? { label: oidc.label, url: '/auth/login' } : null });
     const { by, cookie } = who(req);
     if (!by) throw new DocketError(401, `send Authorization: Bearer <token> (${NAME} token add <name> on the server)`);
     // A cookie travels with any request the browser makes, so changes made with one must come from this page.
@@ -137,7 +216,57 @@ export async function startServer({
     const GET = req.method === 'GET';
     const POST = req.method === 'POST';
 
-    if (GET && path === '/v1/whoami') return send(res, 200, { ...by, repo: label });
+    if (GET && path === '/v1/whoami') return send(res, 200, { ...by, repo: label, sso: !!sso });
+
+    // Tokens issued by people: their agents' tokens, and their own command line's.
+    if (POST && path === '/v1/cli-auth') {
+      if (!canIssue(by) || !cookie) throw new DocketError(403, 'sign in on the page to sign in a command line');
+      const b = await bodyOf(req);
+      const port = Number(b.port);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new DocketError(400, 'bad port');
+      if (!/^[A-Za-z0-9_-]{16,128}$/.test(String(b.state ?? '')) || !/^[A-Za-z0-9_-]{43}$/.test(String(b.challenge ?? ''))) throw new DocketError(400, 'bad sign-in request: run docket login again');
+      let grant;
+      if (b.agent === '*') b.agent = `${by.name.slice(0, 48)}-agent-${randomBytes(2).toString('hex')}`; // one agent, one session
+      if (b.agent) {
+        const paths = String(b.paths ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+        if (b.agent === by.name) throw new DocketError(400, 'that is your own name: give the agent its own');
+        grant = { name: String(b.agent), kind: 'agent', paths: paths.length ? paths : null, maxLines: b.maxLines ? Number(b.maxLines) : null, days: Number(b.days ?? 30), issuedBy: by.name, issuerIsOwner: by.owner, label: b.session ? 'agent session' : 'local agent' };
+      } else {
+        grant = { name: by.name, kind: 'human', owner: by.owner, days: 90, issuedBy: by.name, issuerIsOwner: true, label: 'command line', email: by.email ?? null };
+      }
+      // Check now (name taken, bad paths...) so the page can say so; the token itself is made when the CLI trades the code.
+      try { checkGrant(dataDir, grant); } catch (e) { throw new DocketError(400, e.message); }
+      for (const [k, v] of cliCodes) if (v.expires < Date.now()) cliCodes.delete(k);
+      const code = randomBytes(24).toString('base64url');
+      cliCodes.set(code, { challenge: b.challenge, grant, expires: Date.now() + 120_000 });
+      return send(res, 200, { redirect: `http://127.0.0.1:${port}/callback?code=${code}&state=${encodeURIComponent(b.state)}`, name: grant.name, kind: grant.kind });
+    }
+    if (GET && path === '/v1/tokens') {
+      if (!canIssue(by)) throw new DocketError(403, 'agents cannot see tokens');
+      pruneTokens(dataDir);
+      const all = listTokens(dataDir).map(tokenView);
+      return send(res, 200, { tokens: by.owner ? all : all.filter((t) => t.issuedBy === by.name || t.name === by.name) });
+    }
+    if (POST && path === '/v1/tokens') {
+      if (!canIssue(by)) throw new DocketError(403, 'agents cannot issue tokens');
+      const b = await bodyOf(req);
+      const paths = Array.isArray(b.paths) ? b.paths.map(String).map((x) => x.trim()).filter(Boolean) : String(b.paths ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+      if (b.name === by.name) throw new DocketError(400, 'that is your own name: give the agent its own');
+      let t;
+      try {
+        t = issueToken(dataDir, { name: b.name, kind: 'agent', paths: paths.length ? paths : null, maxLines: b.maxLines ? Number(b.maxLines) : null, days: b.days ?? 30, issuedBy: by.name, issuerIsOwner: by.owner, label: b.label ?? '' });
+      } catch (e) { throw new DocketError(400, e.message); }
+      engine.emit('token-issued', { by: by.name, name: t.name, kind: 'agent', token: t.id, expiresAt: t.expiresAt, paths: t.paths, label: t.label });
+      return send(res, 201, t);
+    }
+    if (POST && (m = path.match(/^\/v1\/tokens\/([0-9a-f]{8})\/revoke$/))) {
+      if (!canIssue(by)) throw new DocketError(403, 'agents cannot revoke tokens');
+      const t = listTokens(dataDir).find((x) => x.id === m[1]);
+      if (!t || !(by.owner || t.issuedBy === by.name || t.name === by.name)) throw new DocketError(404, `no token ${m[1]} of yours`);
+      revokeToken(dataDir, t.id);
+      engine.emit('token-revoked', { by: by.name, name: t.name, kind: t.kind, token: t.id });
+      return send(res, 200, tokenView(t));
+    }
     if (GET && (m = path.match(/^\/v1\/attempts\/([^/]+)\/diff$/))) return send(res, 200, engine.diff(id(m[1])));
     if (GET && path === '/v1/intents') {
       const status = q.get('status') || null;
@@ -193,6 +322,7 @@ export async function startServer({
     try {
       if (u.pathname === '/healthz') return send(res, 200, { ok: true, repo: label, seq: engine.log.seq });
       if (u.pathname.startsWith('/v1/')) return await api(req, res, u.pathname, u.searchParams);
+      if (u.pathname.startsWith('/auth/') && req.method === 'GET') return await auth(req, res, u.pathname, u.searchParams);
       if (req.method === 'GET' && STATIC[u.pathname]) return serveStatic(res, STATIC[u.pathname]);
       return send(res, 404, { error: `${NAME} speaks JSON under /v1/` });
     } catch (e) {
@@ -229,6 +359,7 @@ export async function startServer({
   await new Promise((ok, fail) => { server.once('error', fail); server.listen(port, host, ok); });
   const addr = server.address();
   const local = `http://${addr.family === 'IPv6' ? `[${addr.address}]` : addr.address}:${addr.port}`;
+  if (sso && !sso.redirectUri) sso.redirectUri = `${local}/auth/callback`; // set DOCKET_PUBLIC_URL behind a proxy
   timer = setTimeout(loop, 0);
   return {
     url: local,
@@ -281,6 +412,8 @@ export function describe(e) {
     case 'approved': return `✅ attempt ${e.attempt} approved${who}${e.self ? ' (self-approved, as owner)' : ''}`;
     case 'merged': return `🔀 intent ${e.intent} merged into ${e.base}: attempt ${e.attempt} by ${e.agent}${e.approvedBy ? `, ${e.selfApproved ? 'self-approved by' : 'approved by'} ${e.approvedBy}` : ''}`;
     case 'landing': return `🛬 attempt ${e.attempt} handed to GitHub's merge queue as #${e.pull}${e.state === 'waiting' ? ' (auto-merge on: it queues once GitHub allows)' : ''}`;
+    case 'token-issued': return `🔑 ${e.by} issued ${e.kind === 'human' ? 'a command-line' : 'an agent'} token for ${e.name}${e.paths ? ` (paths ${e.paths.join(', ')})` : ''}, until ${new Date(e.expiresAt).toISOString().slice(0, 10)}`;
+    case 'token-revoked': return `🚫 ${e.by} revoked ${e.name}'s token ${e.token}`;
     case 'requeued': return `↩️ attempt ${e.attempt} requeued: ${e.reason}`;
     default: return `${e.type} ${e.intent ?? ''} ${e.attempt ?? ''}${who}`.trim();
   }

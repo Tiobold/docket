@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import { Client, ClientError } from './client.js';
+import { Client, ClientError, loadConfig, saveConfig, browserLogin, openBrowser } from './client.js';
 import { NAME } from './name.js';
 
 // `docket mcp`: an MCP server on stdio (newline-delimited JSON-RPC 2.0), so any MCP-capable agent can file intents, take
@@ -79,7 +79,11 @@ export async function handle(msg, { client, version }) {
       const { name, arguments: args } = msg.params ?? {};
       if (!TOOLS.some((t) => t.name === name)) return fail(-32602, `unknown tool ${name}`);
       try {
-        const out = await callTool(client(), name, args ?? {});
+        let out;
+        try { out = await callTool(await client(), name, args ?? {}); } catch (e) {
+          if (e.status !== 401) throw e;
+          out = await callTool(await client({ relogin: true }), name, args ?? {}); // the token expired or was revoked
+        }
         return reply({ content: [{ type: 'text', text: JSON.stringify(out, null, 2) }] });
       } catch (e) {
         return reply({ content: [{ type: 'text', text: e.message }], isError: true });
@@ -89,9 +93,29 @@ export async function handle(msg, { client, version }) {
   }
 }
 
-export function serveMcp({ version, input = process.stdin, output = process.stdout }) {
+export function serveMcp({ version, input = process.stdin, output = process.stdout, agent = process.env.DOCKET_AGENT || null, paths = null, maxLines = null, login = browserLogin, open = openBrowser, say = (s) => process.stderr.write(s + '\n') }) {
   let client = null;
-  const lazy = () => (client ??= new Client()); // a missing config becomes a tool error, not a dead server
+  let signingIn = null;
+  // An agent never works with its person's own token. With DOCKET_TOKEN it uses that (a remote agent: the token was put in
+  // its environment's secrets). Otherwise it signs itself in through the person's single sign-on in the browser:
+  //   docket mcp --as <name>   one named agent; its token is saved and reused across sessions
+  //   docket mcp               a new agent for this session only (<person>-agent-xxxx), with a token for a day
+  // If the browser is already signed in, no one has to click anything.
+  const lazy = async ({ relogin = false } = {}) => {
+    if (client && !relogin) return client;
+    if (process.env.DOCKET_TOKEN) {
+      if (relogin) throw new ClientError(401, 'DOCKET_TOKEN was refused: it expired or was revoked. Ask your person for a new one.');
+      return (client = new Client(loadConfig()));
+    }
+    const c = loadConfig({ agent });
+    if (agent && c.token && !relogin) return (client = new Client(c));
+    if (!c.url) throw new ClientError(0, `no server: run ${NAME} login <url> once, or set DOCKET_URL (and DOCKET_TOKEN for a remote agent)`);
+    signingIn ??= login({ url: c.url, agent: agent ?? '*', session: !agent, days: agent ? null : 1, paths, maxLines, open, say }).then((t) => {
+      if (agent) saveConfig({ url: c.url, token: t.token, agent, expiresAt: t.expiresAt });
+      return (client = new Client({ url: c.url, token: t.token }));
+    }).finally(() => { signingIn = null; });
+    return signingIn;
+  };
   const rl = createInterface({ input });
   const pending = new Set();
   rl.on('line', (line) => {

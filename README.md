@@ -155,7 +155,8 @@ docket token owner ana                 # make an existing person an owner, same 
 docket token add claude --agent --paths 'src/**,test/**' --max-lines 400
 
 # anywhere
-docket login https://docket.example.com dk_...
+docket login https://docket.example.com      # with single sign-on: in the browser, a 90-day token for you is saved
+docket login https://docket.example.com dk_...   # or a token you were given
 docket file "Fix the login timeout" --paths 'src/auth/**'
 docket start 4f2a9c --model claude-opus      # prints the branch and the next steps
 #   ...commit on the branch, git push...
@@ -176,6 +177,30 @@ queue, open intents and recent activity, and updates live. An attempt's page sho
 why it needs a person, each check with its output and links to CI runs, the agent's notes and the full diff, with
 Approve and Reject at the end. Owners get "Approve (self, as owner)" on their own work.
 
+### Single sign-on and tokens
+
+Set `DOCKET_OIDC_ISSUER`, `DOCKET_OIDC_CLIENT_ID` and `DOCKET_OIDC_CLIENT_SECRET` and the page offers "Sign in with
+Microsoft" (any OpenID Connect provider works: Entra ID, Okta, Google). `DOCKET_OIDC_ALLOW` says who may sign in and
+`DOCKET_OIDC_OWNERS` who is an owner: emails, `@domains`, `role:<app role>`, `group:<group id>`. Setting it up with
+Entra ID is in [deploy/HETZNER.md](deploy/HETZNER.md).
+
+Then nobody hands out tokens by hand:
+
+- **People**: `docket login <url>` opens the browser and saves a token for you, good for 90 days.
+- **Agents on your computer**: `docket mcp` signs itself in through your SSO the first time a tool is called and gets
+  its own agent token, named `<you>-agent-xxxx`, good for a day. Each session is its own agent in the log. If your
+  browser is already signed in, nobody clicks anything. `docket mcp --as <name>` is one named agent instead, whose token
+  is kept and reused. `--paths` and `--max-lines` limit what it may change.
+- **Agents somewhere else** (a cloud sandbox, CI): issue a token on the page under Tokens and paste it into that
+  environment's secrets as `DOCKET_TOKEN`, with `DOCKET_URL`. Every session there uses it.
+
+Tokens issued this way expire, record who issued them, and can be revoked on the page. Issuing and revoking are in the
+log. An agent never works with its person's own token. Someone who leaves loses access when SSO stops letting them in
+and their tokens expire.
+
+How the browser hand-off is safe: the CLI listens on `127.0.0.1`, and the page sends a one-time code there. The CLI trades
+it for a token with a PKCE verifier only it holds. A link someone sends you can only deliver a code to your own computer.
+
 ### Slack
 
 Set `DOCKET_SLACK_WEBHOOK` to a Slack incoming webhook and `DOCKET_PUBLIC_URL` to the server's address. docket then
@@ -190,13 +215,15 @@ posts when something needs a person (with a link to review it), and when work me
     "docket": {
       "command": "npx",
       "args": ["-y", "@consultingcloud/docket", "mcp"],
-      "env": { "DOCKET_URL": "https://docket.example.com", "DOCKET_TOKEN": "dk_..." }
+      "env": { "DOCKET_URL": "https://docket.example.com" }
     }
   }
 }
 ```
 
-With Claude Code: `claude mcp add docket -e DOCKET_URL=... -e DOCKET_TOKEN=dk_... -- npx -y @consultingcloud/docket mcp`.
+With Claude Code: `claude mcp add docket -e DOCKET_URL=https://docket.example.com -- npx -y @consultingcloud/docket mcp`.
+With single sign-on, each session signs itself in (see above). Without it, or for a remote agent, add
+`-e DOCKET_TOKEN=dk_...`.
 
 Tools: `docket_whoami`, `docket_list_intents`, `docket_file_intent`, `docket_show`, `docket_start_attempt`,
 `docket_submit` (waits for the verdict), `docket_wait`, `docket_abandon`, `docket_queue`. The server's instructions
@@ -217,6 +244,8 @@ All under `/v1/`, with `Authorization: Bearer <token>`, JSON in and out.
 | `POST /v1/attempts/:id/submit` · `/approve` · `/reject` · `/abandon` | |
 | `GET /v1/events?after=<seq>&wait=<s>&attempt=<id>` | long-poll for what happened |
 | `GET /v1/queue` · `GET /v1/log` | |
+| `GET /v1/tokens` · `POST /v1/tokens` · `POST /v1/tokens/:id/revoke` | people: tokens they issued (owners: all), issue an agent token (`name`, `paths`, `maxLines`, `days`) |
+| `GET /v1/auth-methods` | no token needed: is single sign-on on |
 
 ## Honest limits
 
@@ -227,6 +256,8 @@ All under `/v1/`, with `Authorization: Bearer <token>`, JSON in and out.
 - Conflict detection is git's: textual. Two attempts that each pass alone and break together are caught because the
   checks run on the merge with the newest base, not because docket understands code.
 - Overlap warnings compare path globs by their literal prefixes. They are a hint, not a lock.
+- Single sign-on sessions live in the server's memory, so a restart signs people out of the page. Tokens survive.
+  Owner status from SSO is read at sign-in and baked into a CLI token for its 90 days.
 - The isolation of checks is a separate Unix user inside one container. It keeps the token and the data away from
   checks. It is not a VM: don't run checks you would not run in CI.
 

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
-import { Client, ClientError, saveConfig, loadConfig } from './client.js';
+import { Client, ClientError, saveConfig, loadConfig, browserLogin, openBrowser } from './client.js';
 import { addToken, listTokens, removeToken, setOwner } from './auth.js';
 import { startServer, describe, readConfig } from './server.js';
 import { serveMcp } from './mcp.js';
@@ -16,7 +16,14 @@ the newest base, checks its scope, runs the checks on that merge result, and the
 back to the agent. Every step lands in an append-only log in the repository.
 
 Agents and people (DOCKET_URL and DOCKET_TOKEN, or ${NAME} login):
-  ${NAME} login <url> <token>          save where the server is and who you are
+  ${NAME} login <url>                  sign in in the browser; a token for you is issued and saved
+  ${NAME} login <url> <token>          or save a token you were given
+  ${NAME} login <url> --agent <name> [--paths 'src/**'] [--max-lines 400] [--days 30]
+                                       issue a token for an agent on this machine (you approve it in the browser)
+  ${NAME} mcp [--paths ..] [--max-lines N]
+                                       MCP server for an agent session: it signs itself in through your single
+                                       sign-on and gets its own token for the day (<you>-agent-xxxx)
+  ${NAME} mcp --as <name>              the same, as one named agent whose token is kept and reused
   ${NAME} whoami
   ${NAME} file "<title>" [--paths 'src/**,docs/**'] [--description ...] [--base main]
   ${NAME} ls [--status open|merged|...|all]
@@ -31,7 +38,7 @@ Agents and people (DOCKET_URL and DOCKET_TOKEN, or ${NAME} login):
   ${NAME} revert <intent>              people only: a revert commit on the base
   ${NAME} queue
   ${NAME} log [--limit 50]
-  ${NAME} mcp                          an MCP server on stdio, for agents
+  ${NAME} mcp                          an MCP server on stdio, for agents (DOCKET_TOKEN: a remote agent's token)
 
 The server (one per repository):
   ${NAME} serve <git-url> [--port 8788] [--host 127.0.0.1] [--data ./docket-data] [--every 5]
@@ -58,7 +65,7 @@ function parse(argv) {
   }
   return { args, flags };
 }
-const BOOL = new Set(['json', 'agent', 'human', 'owner', 'off', 'wait', 'help', 'switch', 'force']);
+const BOOL = new Set(['json', 'no-browser', 'agent', 'human', 'owner', 'off', 'wait', 'help', 'switch', 'force']);
 const list = (s) => (typeof s === 'string' ? s.split(',').map((x) => x.trim()).filter(Boolean) : null);
 
 const when = (ms) => (ms ? new Date(ms).toISOString().replace('T', ' ').slice(0, 16) : '');
@@ -168,14 +175,35 @@ export async function main(argv, { out = (s) => process.stdout.write(s + '\n'), 
       throw new ClientError(0, `${NAME} token add|owner|ls|rm`);
     }
 
-    if (cmd === 'mcp') { await serveMcp({ version: VERSION }); return 0; }
+    if (cmd === 'mcp') {
+      const agent = typeof flags.as === 'string' ? flags.as : process.env.DOCKET_AGENT || null;
+      await serveMcp({ version: VERSION, agent, paths: list(flags.paths), maxLines: flags['max-lines'] ?? null });
+      return 0;
+    }
 
     if (cmd === 'login') {
-      const [url, token] = rest;
-      if (!url || !token) throw new ClientError(0, `${NAME} login <url> <token>`);
-      const me = await new Client({ url, token }).whoami();
-      const p = saveConfig({ url, token });
-      show(me, () => out(`signed in to ${me.repo} as ${me.name} (${me.kind}); saved in ${p}`));
+      // docket login <url> [token]             you; with no token, sign in in the browser
+      // docket login <url> --agent <name>      a token for an agent on this machine, issued by you in the browser
+      const agent = typeof flags.agent === 'string' ? flags.agent : flags.agent ? rest[1] : null;
+      const url = rest[0] ?? loadConfig().url;
+      const token = agent ? null : rest[1];
+      if (!url) throw new ClientError(0, `${NAME} login <url> [--agent <name>]`);
+      if (agent && !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(agent)) throw new ClientError(0, `"${agent}" is not a usable agent name`);
+      if (token) {
+        const me = await new Client({ url, token }).whoami();
+        const p = saveConfig({ url, token });
+        show(me, () => out(`signed in to ${me.repo} as ${me.name} (${me.kind}); saved in ${p}`));
+        return 0;
+      }
+      const t = await browserLogin({
+        url, agent, paths: list(flags.paths), maxLines: flags['max-lines'] ?? null, days: flags.days ?? null,
+        open: flags['no-browser'] ? () => {} : openBrowser, say: err,
+      });
+      const p = saveConfig({ url, token: t.token, agent, expiresAt: t.expiresAt });
+      const { token: _t, ...shown } = t;
+      show(shown, () => out(agent
+        ? `${t.name} has its own token on ${t.repo}, until ${when(t.expiresAt)}; saved in ${p}\nstart it with: ${NAME} mcp --as ${t.name}   (or DOCKET_AGENT=${t.name})`
+        : `signed in to ${t.repo} as ${t.name}${t.owner ? ' (owner)' : ''} until ${when(t.expiresAt)}; saved in ${p}`));
       return 0;
     }
 

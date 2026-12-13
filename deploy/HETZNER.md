@@ -99,7 +99,36 @@ docker compose exec docket docket token ls
 
 Each token is printed once. Only its hash is kept.
 
-People review at `https://docket.example.com`: sign in with a human token.
+People review at `https://docket.example.com`: sign in with a human token, or with single sign-on (below).
+
+### Single sign-on with Microsoft Entra ID
+
+With SSO, nobody hands out tokens by hand. People sign in on the page with their work account. `docket login <url>`
+signs them in through the browser and saves a 90-day token. Each agent session started with `docket mcp` signs itself in
+the same way and gets its own token for the day.
+
+1. Azure portal → Microsoft Entra ID → App registrations → New registration. Name: Docket. Supported account types:
+   Single tenant. Redirect URI: platform **Web**, `https://docket.example.com/auth/callback`. Register.
+2. From the Overview, copy the **Application (client) ID** and the **Directory (tenant) ID**.
+3. Certificates & secrets → New client secret. Copy its **Value** (not the Secret ID) straight into `.env` on the
+   server. It is shown once. Set a reminder for its expiry.
+4. Optional, to choose owners: App roles → Create app role. Display name: Docket owner. Allowed member types: Users/Groups.
+   Value: `docket.owner`. Then go to Enterprise applications → Docket → Users and groups → Add user/group, and give
+   yourself that role.
+5. Optional, to choose who may sign in at all: Enterprise applications → Docket → Properties → Assignment required:
+   Yes. Then only assigned users and groups get in.
+6. In `.env`:
+   ```sh
+   DOCKET_OIDC_ISSUER=https://login.microsoftonline.com/<tenant id>/v2.0
+   DOCKET_OIDC_CLIENT_ID=<application id>
+   DOCKET_OIDC_CLIENT_SECRET=<secret value>
+   DOCKET_OIDC_ALLOW=@yourcompany.com
+   DOCKET_OIDC_OWNERS=role:docket.owner
+   ```
+   and `docker compose up -d`. The page now shows "Sign in with Microsoft".
+
+The default permission (Microsoft Graph, User.Read) is enough. Docket asks only for `openid email profile`. Some
+tenants need an admin to consent once.
 
 For Slack messages, create an incoming webhook in Slack (Apps → Incoming Webhooks → Add to a channel), put it in
 `.env` as `DOCKET_SLACK_WEBHOOK=...`, and run `docker compose up -d`.
@@ -110,7 +139,8 @@ On your laptop:
 
 ```sh
 npm install -g @consultingcloud/docket
-docket login https://docket.example.com dk_...
+docket login https://docket.example.com          # with SSO: signs you in in the browser
+docket login https://docket.example.com dk_...   # without: the token you were given
 docket whoami
 ```
 

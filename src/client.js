@@ -2,23 +2,85 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { NAME } from './name.js';
+import { createServer } from 'node:http';
+import { createHash, randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
 
 // How agents and people talk to a docket server. Where it is and who you are come from DOCKET_URL and DOCKET_TOKEN, or
 // from `docket login`, which saves them in ~/.config/docket/config.json (mode 600).
 
 export const configPath = () => join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), NAME, 'config.json');
 
-export function loadConfig() {
-  let saved = {};
-  try { saved = JSON.parse(readFileSync(configPath(), 'utf8')); } catch { /* none yet */ }
-  return { url: process.env.DOCKET_URL || saved.url || null, token: process.env.DOCKET_TOKEN || saved.token || null };
+// The file holds the person's own token and, under "agents", tokens of agents on this machine (docket login --agent <name>).
+// An agent picks its own with DOCKET_AGENT=<name> (docket mcp --as <name> sets it).
+function readSaved() {
+  try { return JSON.parse(readFileSync(configPath(), 'utf8')); } catch { return {}; }
 }
 
-export function saveConfig({ url, token }) {
+export function loadConfig({ agent = process.env.DOCKET_AGENT || null } = {}) {
+  const saved = readSaved();
+  const url = process.env.DOCKET_URL || saved.url || null;
+  if (process.env.DOCKET_TOKEN) return { url, token: process.env.DOCKET_TOKEN, agent };
+  return { url, token: agent ? saved.agents?.[agent]?.token ?? null : saved.token ?? null, agent };
+}
+
+export function saveConfig({ url, token, agent = null, expiresAt = null }) {
   const p = configPath();
+  const saved = readSaved();
+  // Another server's tokens are of no use here.
+  const next = saved.url && saved.url.replace(/\/+$/, '') !== url.replace(/\/+$/, '') ? { url } : { ...saved, url };
+  if (agent) next.agents = { ...(next.agents ?? {}), [agent]: { token, expiresAt } };
+  else Object.assign(next, { token, expiresAt });
   mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
-  writeFileSync(p, JSON.stringify({ url, token }, null, 2) + '\n', { mode: 0o600 });
+  writeFileSync(p, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
   return p;
+}
+
+/**
+ * Sign in through the browser: listen on 127.0.0.1, open the docket page, and trade the code it sends back (with the
+ * PKCE verifier only this process knows) for a token. agent: issue a token for that agent instead of the person.
+ * open(url) opens the browser; say(text) talks to the person.
+ */
+export async function browserLogin({ url, agent = null, session = false, paths = null, maxLines = null, days = null, open, say = () => {}, timeoutMs = 5 * 60_000 }) {
+  const base = url.replace(/\/+$/, '');
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const state = randomBytes(16).toString('base64url');
+  let done;
+  const got = new Promise((ok, fail) => { done = { ok, fail }; });
+  const server = createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname !== '/callback') { res.writeHead(404); res.end(); return; }
+    if (u.searchParams.get('state') !== state) { res.writeHead(400, { 'Content-Type': 'text/plain' }); res.end('This sign-in was not started here.'); return; }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!DOCTYPE html><meta charset="utf-8"><title>${NAME}</title><body style="font:16px system-ui;margin:3em">Signed in. You can close this tab and go back to the terminal.</body>`);
+    done.ok(u.searchParams.get('code'));
+  });
+  await new Promise((ok, fail) => { server.once('error', fail); server.listen(0, '127.0.0.1', ok); });
+  const q = new URLSearchParams({ port: String(server.address().port), state, challenge });
+  if (agent) q.set('agent', agent);
+  if (session) q.set('session', '1');
+  if (paths) q.set('paths', paths.join(','));
+  if (maxLines) q.set('maxLines', String(maxLines));
+  if (days) q.set('days', String(days));
+  const link = `${base}/#/cli-auth?${q}`;
+  say(`Opening ${base} in your browser to sign in${agent === '*' ? ' and issue a token for this agent session' : agent ? ` and issue a token for ${agent}` : ''}. If nothing opens, go to:\n${link}`);
+  try { open(link); } catch { /* the link is printed */ }
+  const timer = setTimeout(() => done.fail(new ClientError(0, 'sign-in timed out: run it again')), timeoutMs);
+  try {
+    const code = await got;
+    return await new Client({ url: base, token: null }).call('POST', '/v1/cli-auth/token', { code, verifier });
+  } finally {
+    clearTimeout(timer);
+    server.close();
+    server.closeAllConnections?.();
+  }
+}
+
+/** Open a link in the person's browser. */
+export function openBrowser(link) {
+  const [cmd, args] = process.platform === 'darwin' ? ['open', [link]] : process.platform === 'win32' ? ['cmd', ['/c', 'start', '', link]] : ['xdg-open', [link]];
+  spawn(cmd, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
 }
 
 export class ClientError extends Error {
@@ -27,7 +89,7 @@ export class ClientError extends Error {
 
 export class Client {
   constructor({ url, token } = loadConfig()) {
-    if (!url) throw new ClientError(0, `no server: run ${NAME} login <url> <token>, or set DOCKET_URL and DOCKET_TOKEN`);
+    if (!url) throw new ClientError(0, `no server: run ${NAME} login <url>, or set DOCKET_URL and DOCKET_TOKEN`);
     this.url = url.replace(/\/+$/, '');
     this.token = token;
   }

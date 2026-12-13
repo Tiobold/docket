@@ -35,7 +35,7 @@ export const POLICY = {
 };
 
 /** A bare "remote" with main holding a policy and some files, a running server, and tokens. */
-export async function setup({ policy = POLICY, now } = {}) {
+export async function setup({ policy = POLICY, now, server: serverOptions = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'docket-test-'));
   const remote = join(root, 'remote.git');
   sh(['init', '-q', '--bare', '-b', 'main', remote], root);
@@ -56,7 +56,7 @@ export async function setup({ policy = POLICY, now } = {}) {
 
   const dataDir = join(root, 'data');
   const clock = { t: now ?? Date.now() };
-  const server = await startServer({ dataDir, url: remote, port: 0, everyMs: 3600_000, now: () => clock.t });
+  const server = await startServer({ dataDir, url: remote, port: 0, everyMs: 3600_000, now: () => clock.t, ...serverOptions });
   const tokens = {
     bot: addToken(dataDir, { name: 'bot', kind: 'agent' }).token,
     bot2: addToken(dataDir, { name: 'bot2', kind: 'agent' }).token,
