@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Client, ClientError, saveConfig, loadConfig } from './client.js';
-import { addToken, listTokens, removeToken } from './auth.js';
+import { addToken, listTokens, removeToken, setOwner } from './auth.js';
 import { startServer, describe, readConfig } from './server.js';
 import { serveMcp } from './mcp.js';
 import { NAME } from './name.js';
@@ -34,7 +34,8 @@ Agents and people (DOCKET_URL and DOCKET_TOKEN, or ${NAME} login):
 The server (one per repository):
   ${NAME} serve <git-url> [--port 8788] [--host 127.0.0.1] [--data ./docket-data] [--every 5]
       the git token goes in DOCKET_GIT_TOKEN, never in the URL
-  ${NAME} token add <name> --agent|--human [--paths 'src/**'] [--max-lines 400]
+  ${NAME} token add <name> --agent|--human|--owner [--paths 'src/**'] [--max-lines 400]
+  ${NAME} token owner <name> [--off]   an owner is a human who may approve their own work (recorded as such)
   ${NAME} token ls
   ${NAME} token rm <name>
 
@@ -55,7 +56,7 @@ function parse(argv) {
   }
   return { args, flags };
 }
-const BOOL = new Set(['json', 'agent', 'human', 'wait', 'help']);
+const BOOL = new Set(['json', 'agent', 'human', 'owner', 'off', 'wait', 'help']);
 const list = (s) => (typeof s === 'string' ? s.split(',').map((x) => x.trim()).filter(Boolean) : null);
 
 const when = (ms) => (ms ? new Date(ms).toISOString().replace('T', ' ').slice(0, 16) : '');
@@ -113,19 +114,24 @@ export async function main(argv, { out = (s) => process.stdout.write(s + '\n'), 
     if (cmd === 'token') {
       const [sub, name] = rest;
       if (sub === 'add') {
-        const kind = flags.human ? 'human' : flags.agent ? 'agent' : null;
-        if (!kind) throw new ClientError(0, `say who it is for: ${NAME} token add ${name ?? '<name>'} --agent or --human`);
-        const t = addToken(dataDir, { name, kind, paths: list(flags.paths), maxLines: flags['max-lines'] ?? null });
-        show(t, () => { out(`${t.kind} token for ${t.name} (shown once, keep it secret):`); out(t.token); });
+        const kind = flags.human || flags.owner ? 'human' : flags.agent ? 'agent' : null;
+        if (!kind) throw new ClientError(0, `say who it is for: ${NAME} token add ${name ?? '<name>'} --agent, --human or --owner`);
+        const t = addToken(dataDir, { name, kind, owner: !!flags.owner, paths: list(flags.paths), maxLines: flags['max-lines'] ?? null });
+        show(t, () => { out(`${t.owner ? 'owner' : t.kind} token for ${t.name} (shown once, keep it secret):`); out(t.token); });
+        return 0;
+      }
+      if (sub === 'owner') {
+        const r = setOwner(dataDir, name, !flags.off);
+        show(r, () => out(r.owner ? `${r.name} is an owner: they may approve their own work, and it is recorded as self-approved` : `${r.name} is no longer an owner`));
         return 0;
       }
       if (sub === 'ls') {
         const ts = listTokens(dataDir).map(({ hash, ...t }) => t);
-        show(ts, () => { if (!ts.length) out('no tokens'); for (const t of ts) out(`${t.name.padEnd(20)} ${t.kind.padEnd(6)} ${t.paths ? `paths ${t.paths.join(',')}` : 'all paths'}${t.maxLines ? `, max ${t.maxLines} lines` : ''}`); });
+        show(ts, () => { if (!ts.length) out('no tokens'); for (const t of ts) out(`${t.name.padEnd(20)} ${(t.owner ? 'owner' : t.kind).padEnd(6)} ${t.paths ? `paths ${t.paths.join(',')}` : 'all paths'}${t.maxLines ? `, max ${t.maxLines} lines` : ''}`); });
         return 0;
       }
       if (sub === 'rm') { const n = removeToken(dataDir, name); out(n ? `removed ${name}` : `no token called ${name}`); return n ? 0 : 1; }
-      throw new ClientError(0, `${NAME} token add|ls|rm`);
+      throw new ClientError(0, `${NAME} token add|owner|ls|rm`);
     }
 
     if (cmd === 'mcp') { await serveMcp({ version: VERSION }); return 0; }
@@ -142,7 +148,7 @@ export async function main(argv, { out = (s) => process.stdout.write(s + '\n'), 
     const c = new Client(loadConfig());
     const need = (x, what) => { if (!x) throw new ClientError(0, `which ${what}? ${NAME} help`); return x; };
     switch (cmd) {
-      case 'whoami': { const me = await c.whoami(); show(me, () => out(`${me.name} (${me.kind}) on ${me.repo}${me.paths ? `, paths ${me.paths.join(', ')}` : ''}`)); return 0; }
+      case 'whoami': { const me = await c.whoami(); show(me, () => out(`${me.name} (${me.owner ? 'owner' : me.kind}) on ${me.repo}${me.paths ? `, paths ${me.paths.join(', ')}` : ''}`)); return 0; }
       case 'file': {
         const i = await c.file({ title: need(rest.join(' '), 'title'), description: flags.description, paths: list(flags.paths), base: flags.base });
         show(i, () => { printIntent(i, out); out(`start it: ${NAME} start ${i.id}`); });

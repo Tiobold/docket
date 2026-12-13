@@ -323,3 +323,62 @@ test('a check that leaves a process running still finishes when its shell exits'
     assert.ok(Date.now() - started < 15_000, 'did not wait for the timeout');
   } finally { await t.done(); }
 });
+
+test('an owner lands a change to a protected path by approving it themselves, on the record', async () => {
+  const t = await setup();
+  try {
+    const { setOwner } = await import('../src/auth.js');
+    const ana = t.as('ana');
+    const i = await ana.file({ title: 'Raise the size limit' });
+    const a = await ana.start(i.id);
+    const policy = JSON.parse(t.remoteGit(['show', 'main:docket.json']));
+    t.work(a, { 'docket.json': JSON.stringify({ ...policy, maxLines: 300 }, null, 2) });
+    await ana.submit(a.id);
+    await t.server.drain();
+    assert.equal((await ana.attempt(a.id)).status, 'awaiting-approval');
+    await assert.rejects(ana.approve(a.id), /nobody approves their own work/, 'a plain human still cannot');
+    assert.throws(() => setOwner(t.dataDir, 'bot', true), /only a human/);
+    setOwner(t.dataDir, 'ana', true);
+    assert.equal((await ana.whoami()).owner, true, 'same token, now an owner');
+    const approved = await ana.approve(a.id);
+    assert.equal(approved.approval.self, true);
+    await t.server.drain();
+    const s = await ana.attempt(a.id);
+    assert.equal(s.status, 'merged', s.reason);
+    assert.match(t.remoteGit(['log', '-1', '--format=%B', 'main']), /Docket-Approved-By: ana \(self, owner\)/);
+    assert.equal(JSON.parse(t.remoteGit(['show', 'main:docket.json'])).maxLines, 300);
+    const approvedEvent = (await ana.log(20)).find((e) => e.type === 'approved');
+    assert.equal(approvedEvent.self, true, 'the log says it was a self-approval');
+  } finally { await t.done(); }
+});
+
+test('ownerSelfApproval: false in docket.json means even an owner needs a second person', async () => {
+  const { POLICY } = await import('./helpers.js');
+  const t = await setup({ policy: { ...POLICY, ownerSelfApproval: false } });
+  try {
+    const { setOwner } = await import('../src/auth.js');
+    setOwner(t.dataDir, 'ana', true);
+    const ana = t.as('ana');
+    const i = await ana.file({ title: 'Touch secure' });
+    const a = await ana.start(i.id);
+    t.work(a, { 'secure/keys.txt': 'owner change\n' });
+    await ana.submit(a.id);
+    await t.server.drain();
+    await assert.rejects(ana.approve(a.id), /ownerSelfApproval/);
+  } finally { await t.done(); }
+});
+
+test('agents still may never change protected paths, even when an owner exists', async () => {
+  const t = await setup();
+  try {
+    const { setOwner } = await import('../src/auth.js');
+    setOwner(t.dataDir, 'ana', true);
+    const bot = t.as('bot');
+    const i = await bot.file({ title: 'Sneak a rule change' });
+    const a = await bot.start(i.id);
+    t.work(a, { 'docket.json': '{}' });
+    await bot.submit(a.id);
+    await t.server.drain();
+    assert.equal((await bot.attempt(a.id)).status, 'rejected');
+  } finally { await t.done(); }
+});

@@ -21,7 +21,9 @@ the workflow around it:
 - **Conflicts go back to the agent.** If the base moved, the attempt returns with the conflicting files and the next
   steps. A person is never asked to resolve an agent's conflict.
 - **Identities the server issues.** Every agent and person gets a named token, optionally scoped to paths and a maximum
-  change size. Only people approve, reject and revert, and nobody approves their own work.
+  change size. Only people approve, reject and revert, and nobody approves their own work, except an **owner**: a
+  person who may approve their own changes, so that a lone maintainer can still change protected paths through the
+  queue. A self-approval is recorded as one, in the log and in the commit.
 - **Everything is in the repository.** State lives under `refs/docket/*` and every step is a commit on
   `refs/docket/log`, an append-only log you can read with `git log refs/docket/log`. A new server on a new machine picks
   up where the old one stopped.
@@ -68,18 +70,23 @@ so give the box nothing else worth stealing.
   "maxLines": 1000,
   "leaseHours": 4,
   "maxAttempts": 3,
-  "mergeMethod": "squash"
+  "mergeMethod": "squash",
+  "ownerSelfApproval": true
 }
 ```
 
 The first rule that matches a file decides how that file may merge, and the strictest file decides for the change.
-`never` stops agents only; a person's attempt that touches those paths waits for another person's approval.
+`never` stops agents only; a person's attempt that touches those paths waits for another person's approval, or for
+the owner's own approval when an owner submitted it. Once you are more than one person, set `ownerSelfApproval` to
+`false` so every change to a protected path takes a second pair of eyes.
 
 ## Using it
 
 ```sh
 # on the server
+docket token add claudio --owner       # a person who may approve their own work, recorded as self-approved
 docket token add ana --human
+docket token owner ana                 # make an existing person an owner, same token (--off to undo)
 docket token add claude --agent --paths 'src/**,test/**' --max-lines 400
 
 # anywhere
@@ -89,7 +96,7 @@ docket start 4f2a9c --model claude-opus      # prints the branch and the next st
 #   ...commit on the branch, git push...
 docket submit 81be03 --wait                  # merged, conflict, failed (with the check output) or awaiting-approval
 docket queue                                 # what waits for a person
-docket approve 81be03                        # people only
+docket approve 81be03                        # people only; owners may approve their own
 docket revert 4f2a9c                         # people only: a revert commit on the base
 docket log
 ```

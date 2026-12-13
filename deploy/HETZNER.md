@@ -87,7 +87,7 @@ The first request can take a few seconds while Caddy gets the certificate.
 ## 6. Tokens
 
 ```sh
-docker compose exec docket docket token add <your-name> --human
+docker compose exec docket docket token add <your-name> --owner     # you may approve your own changes, on the record
 docker compose exec docket docket token add claude --agent
 docker compose exec docket docket token ls
 ```

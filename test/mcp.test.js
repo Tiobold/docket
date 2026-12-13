@@ -88,6 +88,11 @@ test('the CLI: tokens on the server side, login and the work loop on the client 
     assert.match(lines.join('\n'), /waiting for a person/);
     assert.equal(await main(['log'], { out }), 0);
     assert.match(lines.join('\n'), /passed its checks and needs a person/);
+    assert.equal(await main(['token', 'owner', 'carla', '--data', t.dataDir], { out }), 0);
+    assert.match(lines.pop(), /carla is an owner/);
+    assert.equal(await main(['whoami'], { out }), 0);
+    assert.match(lines.pop(), /carla \(owner\)/, 'the same token works, now as an owner');
+    assert.equal(await main(['token', 'owner', 'x', '--data', t.dataDir], { out, err: out }), 1);
     assert.equal(await main(['token', 'ls', '--data', t.dataDir, '--json'], { out }), 0);
     assert.ok(!lines.pop().includes('hash'), 'token ls never prints hashes');
   } finally { process.env = env; await t.done(); }

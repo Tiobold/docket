@@ -181,10 +181,17 @@ export class Engine {
     if (by.kind !== 'human') throw forbidden('only people approve');
     const a = this.attempt(attemptId);
     if (!a) throw missing(`no attempt ${attemptId}`);
-    if (a.agent === by.name) throw forbidden('nobody approves their own work');
     if (a.status !== 'awaiting-approval') throw conflict(`attempt ${attemptId} is ${a.status}, not awaiting approval`);
-    const next = this.#set(a, 'queued', { approval: { by: by.name, at: this.now(), headSha: a.headSha } });
-    this.emit('approved', { intent: a.intent, attempt: a.id, by: by.name, head: a.headSha });
+    const self = a.agent === by.name;
+    if (self) {
+      if (!by.owner) throw forbidden('nobody approves their own work (owners can: docket token owner <name> on the server)');
+      const intent = this.intent(a.intent);
+      let allowed = true;
+      try { allowed = this.policy(intent?.base ?? this.defaultBranch()).ownerSelfApproval; } catch { allowed = false; }
+      if (!allowed) throw forbidden('docket.json sets ownerSelfApproval to false: another person has to approve');
+    }
+    const next = this.#set(a, 'queued', { approval: { by: by.name, self, at: this.now(), headSha: a.headSha } });
+    this.emit('approved', { intent: a.intent, attempt: a.id, by: by.name, self, head: a.headSha });
     return next;
   }
 
@@ -366,7 +373,7 @@ export class Engine {
     }
 
     const final = git(['commit-tree', treeSha, '-p', baseSha, ...(policy.mergeMethod === 'merge' ? ['-p', head] : []), '-m',
-      `${intent.title}\n\n${[...trailers, `${title(NAME)}-Evidence: ${evidence.checks.length ? `${evidence.checks.map((c) => c.name).join(', ')} passed on the merge result` : 'no checks configured'}`, ...(a.approval ? [`${title(NAME)}-Approved-By: ${a.approval.by}`] : [])].join('\n')}`,
+      `${intent.title}\n\n${[...trailers, `${title(NAME)}-Evidence: ${evidence.checks.length ? `${evidence.checks.map((c) => c.name).join(', ')} passed on the merge result` : 'no checks configured'}`, ...(a.approval ? [`${title(NAME)}-Approved-By: ${a.approval.by}${a.approval.self ? ' (self, owner)' : ''}`] : [])].join('\n')}`,
     ], { cwd: this.cwd, env: author });
     // A plain push is a fast-forward or nothing: if the base moved while we checked, requeue and judge again.
     const pushed = run(['push', '--quiet', this.remote, `${final}:refs/heads/${intent.base}`], { cwd: this.cwd });
@@ -385,7 +392,7 @@ export class Engine {
     this.#finish(a, 'merged', { evidence, mergeCommit: final });
     for (const other of this.attempts({ intentId: intent.id, status: ACTIVE })) this.#finish(other, 'superseded', { reason: `attempt ${a.id} merged first` });
     this.store.put(INTENT + intent.id, { ...intent, status: 'merged', closedAt: this.now(), mergedAttempt: a.id, mergeCommit: final, preBase: baseSha });
-    return this.emit('merged', { intent: intent.id, attempt: a.id, agent: a.agent, base: intent.base, commit: final, approvedBy: a.approval?.by ?? null });
+    return this.emit('merged', { intent: intent.id, attempt: a.id, agent: a.agent, base: intent.base, commit: final, approvedBy: a.approval?.by ?? null, selfApproved: !!a.approval?.self });
   }
 
   /** Revert a merged intent: a revert commit on its base, pushed. Humans only. */

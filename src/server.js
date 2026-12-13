@@ -203,8 +203,8 @@ export function describe(e) {
     case 'conflict': return `🔁 attempt ${e.attempt} conflicts with the new base: back to ${e.agent}`;
     case 'failed': return `❌ attempt ${e.attempt}${who}: ${e.reason}${e.check ? ` ("${e.check}")` : ''}`;
     case 'awaiting-approval': return `✋ attempt ${e.attempt} passed its checks and needs a person: ${(e.because ?? []).join(', ')}`;
-    case 'approved': return `✅ attempt ${e.attempt} approved${who}`;
-    case 'merged': return `🔀 intent ${e.intent} merged into ${e.base}: attempt ${e.attempt} by ${e.agent}${e.approvedBy ? `, approved by ${e.approvedBy}` : ''}`;
+    case 'approved': return `✅ attempt ${e.attempt} approved${who}${e.self ? ' (self-approved, as owner)' : ''}`;
+    case 'merged': return `🔀 intent ${e.intent} merged into ${e.base}: attempt ${e.attempt} by ${e.agent}${e.approvedBy ? `, ${e.selfApproved ? 'self-approved by' : 'approved by'} ${e.approvedBy}` : ''}`;
     case 'requeued': return `↩️ attempt ${e.attempt} requeued: ${e.reason}`;
     default: return `${e.type} ${e.intent ?? ''} ${e.attempt ?? ''}${who}`.trim();
   }
