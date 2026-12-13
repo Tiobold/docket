@@ -168,6 +168,20 @@ docket log
 
 Every command takes `--json`.
 
+### The review page
+
+The server also serves a page for people, at its root URL. Sign in once with your token; the browser keeps a session
+cookie, never the token, and agent tokens cannot sign in. The inbox shows what waits for a person, what is in the
+queue, open intents and recent activity, and updates live. An attempt's page shows the intent, the agent and model,
+why it needs a person, each check with its output and links to CI runs, the agent's notes and the full diff, with
+Approve and Reject at the end. Owners get "Approve (self, as owner)" on their own work.
+
+### Slack
+
+Set `DOCKET_SLACK_WEBHOOK` to a Slack incoming webhook and `DOCKET_PUBLIC_URL` to the server's address. docket then
+posts when something needs a person (with a link to review it), and when work merges, is rejected or is reverted.
+`DOCKET_NOTIFY_EVENTS` changes which (also: `failed`, `conflict`). A webhook that fails never holds up the queue.
+
 ### MCP
 
 ```json

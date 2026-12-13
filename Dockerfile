@@ -9,6 +9,7 @@ WORKDIR /app
 COPY package.json ./
 COPY bin ./bin
 COPY src ./src
+COPY web ./web
 RUN npm install --global --omit=dev . && docket version
 ENV DOCKET_HOST=0.0.0.0 DOCKET_DATA=/data DOCKET_CHECK_USER=runner PORT=8788
 VOLUME /data

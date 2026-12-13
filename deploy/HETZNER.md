@@ -99,6 +99,11 @@ docker compose exec docket docket token ls
 
 Each token is printed once. Only its hash is kept.
 
+People review at `https://docket.example.com`: sign in with a human token.
+
+For Slack messages, create an incoming webhook in Slack (Apps → Incoming Webhooks → Add to a channel), put it in
+`.env` as `DOCKET_SLACK_WEBHOOK=...`, and run `docker compose up -d`.
+
 ## 7. Use it
 
 On your laptop:

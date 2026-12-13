@@ -1,9 +1,12 @@
 import { createServer } from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { readFileSync as readStatic } from 'node:fs';
+import { makeNotifier } from './notify.js';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { git, run } from './git.js';
 import { Engine, DocketError, ACTIVE } from './engine.js';
-import { identify } from './auth.js';
+import { identify, identifyHash, tokenHash } from './auth.js';
 import { NAME } from './name.js';
 
 // docket serve: one process per repository, on any machine that can push to it. It keeps a bare mirror, owns all docket
@@ -62,26 +65,80 @@ async function bodyOf(req) {
 const ID = /^[0-9a-f]{6}$/;
 
 /** Start serving. Resolves to { url, engine, stop, drain } (drain: run the queue until it is empty, for tests). */
-export async function startServer({ dataDir, url, port = 8788, host = '127.0.0.1', everyMs = 5000, now = () => Date.now(), log = () => {} }) {
+export async function startServer({
+  dataDir, url, port = 8788, host = '127.0.0.1', everyMs = 5000, now = () => Date.now(), log = () => {},
+  publicUrl = process.env.DOCKET_PUBLIC_URL ?? null, slackWebhook = process.env.DOCKET_SLACK_WEBHOOK ?? null,
+  notifyEvents = process.env.DOCKET_NOTIFY_EVENTS ?? null,
+}) {
   const cwd = initData({ dataDir, url });
-  const engine = new Engine({ cwd, remote: REMOTE, now, onEvent: (e) => log(describe(e)) });
+  let notify = () => {};
+  const engine = new Engine({ cwd, remote: REMOTE, now, onEvent: (e) => { log(describe(e)); notify(e); } });
+  notify = makeNotifier({ webhook: slackWebhook, publicUrl, events: notifyEvents, engine, log });
   engine.sync();
   engine.restore();
   engine.recover();
   const label = readConfig(dataDir).url.replace(/^[a-z+]+:\/\/([^@/]*@)?/i, '').replace(/\.git$/, '');
 
-  const who = (req) => identify(dataDir, String(req.headers.authorization ?? '').match(/^Bearer\s+(\S+)$/i)?.[1]);
+  // People sign in to the web page with their token once; the browser then holds only a session cookie. Sessions live in
+  // memory (a restart signs everyone out) and end when their token is removed.
+  const sessions = new Map();
+  const SESSION_MS = 12 * 3600_000;
+  const cookieOf = (req) => String(req.headers.cookie ?? '').split(/;\s*/).map((c) => c.split('=')).find(([k]) => k === 'docket_session')?.[1];
+  const sessionOf = (req) => {
+    const sid = cookieOf(req);
+    const s = sid && sessions.get(sid);
+    if (!s || s.expires < Date.now()) { if (sid) sessions.delete(sid); return null; }
+    const id = identifyHash(dataDir, s.hash);
+    if (!id) { sessions.delete(sid); return null; }
+    return id;
+  };
+  const who = (req) => {
+    const bearer = String(req.headers.authorization ?? '').match(/^Bearer\s+(\S+)$/i)?.[1];
+    if (bearer) return { by: identify(dataDir, bearer), cookie: false };
+    return { by: sessionOf(req), cookie: true };
+  };
+  const secure = (req) => String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim() === 'https';
+  const sameOrigin = (req) => {
+    try { return new URL(String(req.headers.origin ?? '')).host === req.headers.host; } catch { return false; }
+  };
+  const attemptsLeft = new Map(); // sign-in attempts per address, per minute
+  async function signIn(req, res) {
+    if (!sameOrigin(req)) throw new DocketError(403, 'sign in from the docket page');
+    const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
+    const slot = attemptsLeft.get(ip);
+    const t = Date.now();
+    if (slot && slot.until > t && slot.n >= 10) throw new DocketError(429, 'too many sign-in attempts: wait a minute');
+    attemptsLeft.set(ip, slot && slot.until > t ? { ...slot, n: slot.n + 1 } : { until: t + 60_000, n: 1 });
+    const b = await bodyOf(req);
+    const by = identify(dataDir, b.token);
+    if (!by) throw new DocketError(401, 'that token is not valid here');
+    if (by.kind !== 'human') throw new DocketError(403, 'agent tokens use the API, not the web page');
+    const sid = randomBytes(32).toString('base64url');
+    sessions.set(sid, { hash: tokenHash(b.token), expires: Date.now() + SESSION_MS });
+    res.setHeader('Set-Cookie', `docket_session=${sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MS / 1000}${secure(req) ? '; Secure' : ''}`);
+    return send(res, 200, { ...by, repo: label });
+  }
 
   async function api(req, res, path, q) {
-    const by = who(req);
-    if (!by) throw new DocketError(401, `send Authorization: Bearer <token> (${NAME} token add <name> on the server)`);
     if (req.method === 'POST' && !/^application\/json\b/i.test(String(req.headers['content-type'] ?? ''))) throw new DocketError(415, 'send JSON');
+    if (req.method === 'POST' && path === '/v1/session') return signIn(req, res);
+    if (req.method === 'POST' && path === '/v1/session/end') {
+      const sid = cookieOf(req);
+      if (sid) sessions.delete(sid);
+      res.setHeader('Set-Cookie', 'docket_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
+      return send(res, 200, { ok: true });
+    }
+    const { by, cookie } = who(req);
+    if (!by) throw new DocketError(401, `send Authorization: Bearer <token> (${NAME} token add <name> on the server)`);
+    // A cookie travels with any request the browser makes, so changes made with one must come from this page.
+    if (cookie && req.method !== 'GET' && !sameOrigin(req)) throw new DocketError(403, 'cross-site request refused');
     const id = (s) => { if (!ID.test(s)) throw new DocketError(400, `"${s}" is not an id (6 hex characters)`); return s; };
     let m;
     const GET = req.method === 'GET';
     const POST = req.method === 'POST';
 
     if (GET && path === '/v1/whoami') return send(res, 200, { ...by, repo: label });
+    if (GET && (m = path.match(/^\/v1\/attempts\/([^/]+)\/diff$/))) return send(res, 200, engine.diff(id(m[1])));
     if (GET && path === '/v1/intents') {
       const status = q.get('status') || null;
       return send(res, 200, { intents: engine.intents({ status }).slice(0, 200).map((i) => ({ ...i, attempts: engine.attempts({ intentId: i.id }).map(brief) })) });
@@ -123,9 +180,10 @@ export async function startServer({ dataDir, url, port = 8788, host = '127.0.0.1
       const events = await engine.log.wait({ after, waitMs, match: (e) => (!intent || e.intent === intent) && (!attempt || e.attempt === attempt) });
       return send(res, 200, { events, seq: engine.log.seq });
     }
-    if (GET && path === '/v1/log') return send(res, 200, { log: engine.log.read(Math.min(Number(q.get('limit') ?? 50), 500)) });
+    if (GET && path === '/v1/log') return send(res, 200, { log: engine.log.read(Math.min(Number(q.get('limit') ?? 50), 500)).map((e) => ({ ...e, text: describe(e) })) });
     if (GET && path === '/v1/queue') {
-      return send(res, 200, { queue: engine.attempts({ status: ['queued', 'verifying', 'landing'] }).map(brief), waiting: engine.attempts({ status: 'awaiting-approval' }).map(brief), busy });
+      const titled = (a) => ({ ...brief(a), title: engine.intent(a.intent)?.title ?? null, lines: a.evidence?.lines ?? null, files: a.evidence?.fileCount ?? null, because: a.evidence?.because ?? [], approvalSelf: by.owner && a.agent === by.name });
+      return send(res, 200, { queue: engine.attempts({ status: ['queued', 'verifying', 'landing'] }).map(titled), waiting: engine.attempts({ status: 'awaiting-approval' }).map(titled), busy });
     }
     throw new DocketError(404, 'no such endpoint');
   }
@@ -135,6 +193,7 @@ export async function startServer({ dataDir, url, port = 8788, host = '127.0.0.1
     try {
       if (u.pathname === '/healthz') return send(res, 200, { ok: true, repo: label, seq: engine.log.seq });
       if (u.pathname.startsWith('/v1/')) return await api(req, res, u.pathname, u.searchParams);
+      if (req.method === 'GET' && STATIC[u.pathname]) return serveStatic(res, STATIC[u.pathname]);
       return send(res, 404, { error: `${NAME} speaks JSON under /v1/` });
     } catch (e) {
       const status = e instanceof DocketError ? e.status : 500;
@@ -177,6 +236,15 @@ export async function startServer({ dataDir, url, port = 8788, host = '127.0.0.1
     drain: async () => { while (busy) await new Promise((r) => setTimeout(r, 10)); await work(); },
     stop: () => new Promise((ok) => { stopped = true; clearTimeout(timer); server.close(() => ok()); server.closeAllConnections?.(); }),
   };
+}
+
+// The review page: three files, no build step, nothing from other origins.
+const STATIC = { '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'] };
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+function serveStatic(res, [file, type]) {
+  const body = readStatic(new URL(`../web/${file}`, import.meta.url));
+  res.writeHead(200, { 'Content-Type': `${type}; charset=utf-8`, 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-cache' });
+  res.end(body);
 }
 
 const brief = (a) => ({ id: a.id, intent: a.intent, agent: a.agent, model: a.model, status: a.status, branch: a.branch, leaseExpiresAt: a.leaseExpiresAt, reason: a.reason ?? null });

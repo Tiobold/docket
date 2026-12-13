@@ -95,6 +95,21 @@ export class Engine {
     return this.store.list(ATTEMPT).filter((a) => (!intentId || a.intent === intentId) && (!status || [].concat(status).includes(a.status))).sort((a, b) => a.createdAt - b.createdAt);
   }
 
+  /** What an attempt changes, as the merge would see it: a stat and a patch (capped). */
+  diff(attemptId, { maxBytes = 400_000 } = {}) {
+    const a = this.attempt(attemptId);
+    if (!a) throw missing(`no attempt ${attemptId}`);
+    const head = a.evidence?.head ?? a.headSha ?? revParse(`refs/heads/${a.branch}`, this.cwd) ?? revParse(ARCHIVE + a.id, this.cwd);
+    const base = a.evidence?.baseSha ?? a.baseSha;
+    if (!head || head === base) return { stat: '', patch: '', truncated: false, empty: true };
+    const range = `${base}...${head}`;
+    const stat = run(['diff', '--stat=120', '--no-renames', range], { cwd: this.cwd });
+    const patch = run(['diff', '--no-renames', '--no-color', range], { cwd: this.cwd });
+    if (!patch.ok) throw conflict(`cannot show this diff: ${patch.err.split('\n')[0]}`);
+    const truncated = patch.out.length > maxBytes;
+    return { base, head, stat: stat.out.trimEnd(), patch: truncated ? patch.out.slice(0, maxBytes) : patch.out, truncated };
+  }
+
   /** An intent with its attempts, for people and agents alike. */
   view(intentId) {
     const i = this.intent(intentId);

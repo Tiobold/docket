@@ -52,6 +52,14 @@ export function removeToken(dataDir, name) {
   return tokens.length - kept.length;
 }
 
+export const tokenHash = hash;
+
+/** The identity whose token has this hash, if that token still exists (sessions die with their token). */
+export function identifyHash(dataDir, h) {
+  const t = listTokens(dataDir).find((x) => x.hash === h);
+  return t ? { name: t.name, kind: t.kind, owner: !!t.owner, paths: t.paths, maxLines: t.maxLines } : null;
+}
+
 /** The identity behind a token: { name, kind, paths, maxLines } or null. */
 export function identify(dataDir, token) {
   if (!token || !String(token).startsWith('dk_')) return null;

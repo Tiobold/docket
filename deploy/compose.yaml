@@ -8,6 +8,9 @@ services:
       DOCKET_REPO: ${DOCKET_REPO:?set DOCKET_REPO in .env}
       DOCKET_GIT_TOKEN: ${DOCKET_GIT_TOKEN:?set DOCKET_GIT_TOKEN in .env}
       DOCKET_CHECK_ENV: ${DOCKET_CHECK_ENV:-}
+      DOCKET_PUBLIC_URL: https://${DOCKET_DOMAIN}
+      DOCKET_SLACK_WEBHOOK: ${DOCKET_SLACK_WEBHOOK:-}
+      DOCKET_NOTIFY_EVENTS: ${DOCKET_NOTIFY_EVENTS:-}
     volumes:
       - docket-data:/data
     expose:
