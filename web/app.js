@@ -257,7 +257,8 @@ async function attemptView(id) {
     intent.description ? h('div.card', {}, h('p.text', {}, intent.description)) : null,
     a.status === 'awaiting-approval' ? h('p.jump', {}, h('a', { href: '#decide', onclick: (ev) => { ev.preventDefault(); document.getElementById('decide')?.scrollIntoView({ behavior: 'smooth' }); } }, 'Waiting for a person: review below, then decide ↓')) : null,
     h('div.card', {}, facts),
-    e?.because?.length ? [h('h2', {}, 'Why it needs a person'), h('div.card', {}, e.because.map((b) => h('div', {}, b)))] : null,
+    e?.because?.length ? [h('h2', {}, 'Why it needs a person'), h('div.card', {}, e.because.map((b) => h('div', {}, b)),
+      (e.approvers ?? []).map((n) => h('div.note', {}, `${n.files.slice(0, 3).join(', ')}${n.fileCount > 3 ? ` and ${n.fileCount - 3} more` : ''}: approved by ${n.approvers.join(' or ')}`)))] : null,
     h('h2', {}, 'Evidence'), checks,
     a.notes ? [h('h2', {}, 'What the agent says'), h('div.card', {}, h('p.text', {}, a.notes))] : null,
     h('h2', {}, 'Changes'), diffView(diff),
@@ -288,11 +289,13 @@ function actions(a) {
       route();
     } catch (e) { err.textContent = e.message; ev.target.disabled = false; }
   };
-  const canApprove = !own || me.owner;
+  const notListed = a.mayApprove === false;
+  const canApprove = (!own || me.owner) && !notListed;
   return h('div.actions', { id: 'decide' },
     h('button.primary', { type: 'button', onclick: act('approve'), disabled: !canApprove }, own && me.owner ? 'Approve (self, as owner)' : 'Approve'),
     reason,
     h('button.danger', { type: 'button', onclick: act('reject') }, 'Reject'),
+    notListed ? h('span.note', {}, 'You are not among the approvers docket.json names for these files (listed above).') :
     !canApprove ? h('span.note', {}, 'Your own work: someone else approves it.') : h('span.note', {}, 'Approving puts it back in the queue; it merges if the checks still pass on the newest base.'),
     err,
   );

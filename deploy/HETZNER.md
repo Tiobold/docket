@@ -114,7 +114,9 @@ the same way and gets its own token for the day.
    server. It is shown once. Set a reminder for its expiry.
 4. Optional, to choose owners: App roles → Create app role. Display name: Docket owner. Allowed member types: Users/Groups.
    Value: `docket.owner`. Then go to Enterprise applications → Docket → Users and groups → Add user/group, and give
-   yourself that role.
+   yourself that role. Roles for `approvers` in docket.json (say `docket.security` for `"approvers":
+   ["role:docket.security"]`) are made the same way; nothing changes in `.env` for them. People sign in again to pick
+   up a new role.
 5. Optional, to choose who may sign in at all: Enterprise applications → Docket → Properties → Assignment required:
    Yes. Then only assigned users and groups get in.
 6. In `.env`:

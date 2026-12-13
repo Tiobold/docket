@@ -17,7 +17,7 @@ export function listTokens(dataDir) {
 }
 
 const live = (t, now = Date.now()) => !t.expiresAt || t.expiresAt > now;
-const identityOf = (t) => ({ name: t.name, kind: t.kind, owner: !!t.owner, paths: t.paths, maxLines: t.maxLines, tokenId: t.id, issuedBy: t.issuedBy ?? null, email: t.email ?? null });
+const identityOf = (t) => ({ name: t.name, kind: t.kind, owner: !!t.owner, paths: t.paths, maxLines: t.maxLines, tokenId: t.id, issuedBy: t.issuedBy ?? null, email: t.email ?? null, roles: t.roles ?? [], groups: t.groups ?? [] });
 const DAY = 86_400_000;
 
 function save(dataDir, tokens) {
@@ -55,12 +55,13 @@ export function checkGrant(dataDir, { name, kind, paths = null, maxLines = null,
   if (kind === 'agent' && !issuerIsOwner && same.some((t) => t.issuedBy !== issuedBy)) throw new Error(`the agent ${name} belongs to ${same[0].issuedBy}: pick another name`);
 }
 
-export function issueToken(dataDir, { name, kind, owner = false, paths = null, maxLines = null, days = 30, issuedBy, issuerIsOwner = false, label = '', email = null, now = Date.now() }) {
+export function issueToken(dataDir, { name, kind, owner = false, paths = null, maxLines = null, days = 30, issuedBy, issuerIsOwner = false, label = '', email = null, roles = [], groups = [], now = Date.now() }) {
   checkGrant(dataDir, { name, kind, paths, maxLines, days, issuedBy, issuerIsOwner, now });
   const token = `dk_${randomBytes(24).toString('base64url')}`;
   const entry = {
     id: randomBytes(4).toString('hex'), name, kind, owner: !!owner && kind === 'human', hash: hash(token), paths: paths ?? null,
     maxLines: maxLines === null ? null : Number(maxLines), createdAt: now, expiresAt: now + Math.round(Number(days) * DAY), issuedBy, label: String(label).slice(0, 100), email,
+    ...(kind === 'human' ? { roles, groups } : {}),
   };
   save(dataDir, [...listTokens(dataDir), entry]);
   const { hash: _h, ...shown } = entry;

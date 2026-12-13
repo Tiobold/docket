@@ -9,6 +9,9 @@ import { matchesAny } from './glob.js';
 //   "rules": [                                        first rule matching a file decides how it may merge
 //     { "paths": [".github/**", "docket.json"], "merge": "never" },   agents may not change these at all
 //     { "paths": ["migrations/**", "auth/**"], "merge": "human" },    evidence plus a human approval
+//     { "paths": ["manifest/**"], "merge": "human", "approvers": ["role:manifest.owner"] }
+//                                                     ...from one of these people: role:<app role>, group:<group id>,
+//                                                     an email, an @domain or a docket name
 //     { "paths": ["**"], "merge": "auto" }                             evidence alone
 //   ],
 //   "maxLines": 1000, "leaseHours": 4, "maxAttempts": 3, "mergeMethod": "squash",
@@ -17,7 +20,9 @@ import { matchesAny } from './glob.js';
 //                                                     also wait for these GitHub check runs on the merge result;
 //                                                     draft: open the CI pull request as a draft (false: ready for
 //                                                     review, for workflows that skip drafts); skipped: whether a
-//                                                     named check that reports "skipped" counts as passed
+//                                                     named check that reports "skipped" counts as passed;
+//   "ci": { ..., "mustRun": { "main-validation": ["force-app/**"] } }
+//                                                     a check that may skip, except when the change touches these
 //   "land": "docket"                                  or "github-merge-queue": a pull request through GitHub's queue
 // }
 //
@@ -40,6 +45,14 @@ export function parsePolicy(text) {
   if (!Array.isArray(p.rules) || !p.rules.every((r) => r && Array.isArray(r.paths) && MODES.includes(r.merge))) {
     throw new PolicyError(`rules must be a list of { paths: [globs], merge: ${MODES.join('|')} }`);
   }
+  for (const r of p.rules) {
+    if (r.approvers === undefined) continue;
+    if (r.merge !== 'human') throw new PolicyError(`approvers only go on rules with "merge": "human" (paths ${r.paths.join(', ')})`);
+    if (!Array.isArray(r.approvers) || !r.approvers.length || !r.approvers.every((x) => typeof x === 'string' && x.trim())) throw new PolicyError('approvers is a non-empty list: role:<app role>, group:<group id>, an email, an @domain or a docket name');
+    const team = r.approvers.find((x) => /^@[^@]*\//.test(x));
+    if (team) throw new PolicyError(`approvers cannot name a GitHub team (${team}): use the matching single sign-on role or group, role:<app role> or group:<group id>`);
+    r.approvers = r.approvers.map((x) => x.trim().toLowerCase());
+  }
   for (const k of ['maxLines', 'leaseHours', 'maxAttempts']) if (!(Number(p[k]) > 0)) throw new PolicyError(`${k} must be a positive number`);
   if (!['squash', 'merge'].includes(p.mergeMethod)) throw new PolicyError('mergeMethod is squash or merge');
   if (typeof p.ownerSelfApproval !== 'boolean') throw new PolicyError('ownerSelfApproval is true or false');
@@ -51,9 +64,16 @@ export function parsePolicy(text) {
     if (c.trigger !== undefined && !['pull_request', 'push'].includes(c.trigger)) throw new PolicyError('ci.trigger is pull_request or push');
     if (c.draft !== undefined && typeof c.draft !== 'boolean') throw new PolicyError('ci.draft is true or false');
     if (c.skipped !== undefined && !['pass', 'fail'].includes(c.skipped)) throw new PolicyError('ci.skipped is pass or fail');
+    if (c.mustRun !== undefined) {
+      const m = c.mustRun;
+      const ok2 = m && typeof m === 'object' && !Array.isArray(m) && Object.entries(m).every(([n, g]) => n.trim() && Array.isArray(g) && g.length && g.every((x) => typeof x === 'string' && x.trim()));
+      if (!ok2) throw new PolicyError('ci.mustRun is { "check name": ["paths/**", ...] }: that check may not be skipped when the change touches those paths');
+      const unknown = c.github === '*' ? [] : Object.keys(m).filter((n) => !c.github.includes(n));
+      if (unknown.length) throw new PolicyError(`ci.mustRun names ${unknown.join(', ')}, which ci.github does not wait for`);
+    }
     p.ci = {
       github: c.github, trigger: c.trigger ?? 'pull_request', timeoutSec: Number(c.timeoutSec) > 0 ? Number(c.timeoutSec) : 1800,
-      draft: c.draft ?? true, skipped: c.skipped ?? 'pass',
+      draft: c.draft ?? true, skipped: c.skipped ?? 'pass', mustRun: c.mustRun ?? {},
     };
   } else p.ci = null;
   return p;
@@ -66,6 +86,42 @@ export function loadPolicy(baseRef, cwd) {
 
 /** How a file may merge: the first matching rule, else auto. */
 export const modeOf = (path, policy) => policy.rules.find((r) => matchesAny(path, r.paths))?.merge ?? 'auto';
+
+/**
+ * Who may approve a change: one entry per rule with approvers that a changed file falls under,
+ * [{ approvers: [...], files: [...] }]. An approver has to satisfy every entry. Empty: any person may approve.
+ */
+export function approversFor(paths, policy) {
+  const out = new Map();
+  for (const p of paths) {
+    const r = policy.rules.find((x) => matchesAny(p, x.paths));
+    if (!r?.approvers) continue;
+    if (!out.has(r)) out.set(r, { approvers: r.approvers, files: [] });
+    out.get(r).files.push(p);
+  }
+  return [...out.values()].map((x) => ({ approvers: x.approvers, files: x.files.slice(0, 20), fileCount: x.files.length }));
+}
+
+/** Does a person match one of these approvers? person: { name, email?, roles?, groups? }. */
+export function isApprover(person, approvers) {
+  const email = String(person?.email ?? '').toLowerCase();
+  const roles = (person?.roles ?? []).map((x) => String(x).toLowerCase());
+  const groups = (person?.groups ?? []).map((x) => String(x).toLowerCase());
+  const name = String(person?.name ?? '').toLowerCase();
+  return approvers.some((a) => {
+    if (a.startsWith('role:')) return roles.includes(a.slice(5));
+    if (a.startsWith('group:')) return groups.includes(a.slice(6));
+    if (a.startsWith('@')) return !!email && email.endsWith(a);
+    if (a.includes('@')) return email === a;
+    return name === a;
+  });
+}
+
+/** Which approver lists a person does not satisfy (empty: they may approve). */
+export const missingApprovals = (person, needs = []) => needs.filter((n) => !isApprover(person, n.approvers));
+
+/** The checks that may not be skipped for this change: names in ci.mustRun whose paths it touches. */
+export const mustRunFor = (paths, policy) => Object.entries(policy.ci?.mustRun ?? {}).filter(([, globs]) => paths.some((p) => matchesAny(p, globs))).map(([n]) => n);
 
 /**
  * The merge verdict for a set of changed files: { mode: 'auto'|'human'|'never', because: [...] }.

@@ -8,6 +8,7 @@ import { git, run } from './git.js';
 import { Engine, DocketError, ACTIVE } from './engine.js';
 import { identify, identifyHash, tokenHash, issueToken, checkGrant, revokeToken, listTokens, pruneTokens } from './auth.js';
 import { Oidc, oidcConfigFromEnv, matches } from './oidc.js';
+import { missingApprovals } from './policy.js';
 import { NAME } from './name.js';
 
 // docket serve: one process per repository, on any machine that can push to it. It keeps a bare mirror, owns all docket
@@ -166,7 +167,7 @@ export async function startServer({
       if (oidc.allow.length && !matches(person, oidc.allow)) { log(`sign-in refused: ${person.email} is not allowed`); return fail(`${person.email} may not use this docket: ask whoever runs it`); }
       const name = nameFor(person);
       const owner = matches(person, oidc.owners) || listTokens(dataDir).some((t) => t.name === name && t.kind === 'human' && t.owner && (!t.expiresAt || t.expiresAt > Date.now()));
-      const by = { name, kind: 'human', owner, paths: null, maxLines: null, email: person.email, via: 'sso' };
+      const by = { name, kind: 'human', owner, paths: null, maxLines: null, email: person.email, roles: person.roles, groups: person.groups, via: 'sso' };
       newSession(req, res, { sso: by });
       const cookie = res.getHeader('Set-Cookie');
       log(`${name} (${person.email}) signed in${owner ? ' as an owner' : ''}`);
@@ -232,7 +233,7 @@ export async function startServer({
         if (b.agent === by.name) throw new DocketError(400, 'that is your own name: give the agent its own');
         grant = { name: String(b.agent), kind: 'agent', paths: paths.length ? paths : null, maxLines: b.maxLines ? Number(b.maxLines) : null, days: Number(b.days ?? 30), issuedBy: by.name, issuerIsOwner: by.owner, label: b.session ? 'agent session' : 'local agent' };
       } else {
-        grant = { name: by.name, kind: 'human', owner: by.owner, days: 90, issuedBy: by.name, issuerIsOwner: true, label: 'command line', email: by.email ?? null };
+        grant = { name: by.name, kind: 'human', owner: by.owner, days: 90, issuedBy: by.name, issuerIsOwner: true, label: 'command line', email: by.email ?? null, roles: by.roles ?? [], groups: by.groups ?? [] };
       }
       // Check now (name taken, bad paths...) so the page can say so; the token itself is made when the CLI trades the code.
       try { checkGrant(dataDir, grant); } catch (e) { throw new DocketError(400, e.message); }
@@ -288,7 +289,8 @@ export async function startServer({
     if (GET && (m = path.match(/^\/v1\/attempts\/([^/]+)$/))) {
       const a = engine.attempt(id(m[1]));
       if (!a) throw new DocketError(404, `no attempt ${m[1]}`);
-      return send(res, 200, withHowTo(a, readConfig(dataDir).url, by));
+      const mayApprove = a.status === 'awaiting-approval' && by.kind === 'human' ? { mayApprove: !missingApprovals(by, a.evidence?.approvers).length } : {};
+      return send(res, 200, { ...withHowTo(a, readConfig(dataDir).url, by), ...mayApprove });
     }
     if (POST && (m = path.match(/^\/v1\/attempts\/([^/]+)\/(submit|approve|reject|abandon)$/))) {
       const b = await bodyOf(req);

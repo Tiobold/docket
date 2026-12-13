@@ -162,6 +162,18 @@ test('GitHub CI: with "skipped": "fail" a required check that did not run is no 
   } finally { await t.done(); }
 });
 
+test('GitHub CI: ci.mustRun refuses a skip only for changes under its paths', async () => {
+  const t = await ciSetup({ skipDraft: true, ci: { mustRun: { test: ['src/**'] } } });
+  try {
+    const { s } = await land(t, 'bot', { 'src/app.txt': 'must run\n' });
+    assert.equal(s.status, 'failed');
+    assert.match(s.evidence.checks.find((c) => c.name === 'github:test').output, /must run for \("ci": \{ "mustRun" \}\)/);
+    const { s: docs } = await land(t, 'bot', { 'notes/x.txt': 'not under src\n' }, 'Notes');
+    assert.equal(docs.status, 'merged', docs.reason);
+    assert.match(docs.evidence.checks.find((c) => c.name === 'github:test').output, /counted as passed/);
+  } finally { await t.done(); }
+});
+
 test('GitHub CI: a token without the permissions fails the attempt with what to add', async () => {
   const t = await ciSetup({ deny: true });
   try {
@@ -177,9 +189,9 @@ test('policy: ci is validated', async () => {
   assert.throws(() => parsePolicy('{"ci":{"github":[]}}'), /ci is/);
   assert.throws(() => parsePolicy('{"ci":{"github":["t"],"trigger":"tag"}}'), /trigger/);
   const p = parsePolicy('{"ci":{"github":"*"}}');
-  assert.deepEqual(p.ci, { github: '*', trigger: 'pull_request', timeoutSec: 1800, draft: true, skipped: 'pass' });
+  assert.deepEqual(p.ci, { github: '*', trigger: 'pull_request', timeoutSec: 1800, draft: true, skipped: 'pass', mustRun: {} });
   assert.throws(() => parsePolicy('{"ci":{"github":["t"],"draft":"no"}}'), /ci.draft/);
   assert.throws(() => parsePolicy('{"ci":{"github":["t"],"skipped":"ignore"}}'), /ci.skipped/);
-  assert.deepEqual(parsePolicy('{"ci":{"github":["t"],"draft":false,"skipped":"fail"}}').ci, { github: ['t'], trigger: 'pull_request', timeoutSec: 1800, draft: false, skipped: 'fail' });
+  assert.deepEqual(parsePolicy('{"ci":{"github":["t"],"draft":false,"skipped":"fail"}}').ci, { github: ['t'], trigger: 'pull_request', timeoutSec: 1800, draft: false, skipped: 'fail', mustRun: {} });
   assert.equal(verdict(['src/a.js'], p).mode, 'auto', 'GitHub CI alone counts as evidence');
 });

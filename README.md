@@ -75,7 +75,8 @@ so give the box nothing else worth stealing.
   ],
   "rules": [
     { "paths": [".github/**", "docket.json"], "merge": "never" },
-    { "paths": ["migrations/**", "src/auth/**"], "merge": "human" },
+    { "paths": ["migrations/**"], "merge": "human" },
+    { "paths": ["src/auth/**"], "merge": "human", "approvers": ["role:security", "dana@example.com"] },
     { "paths": ["**"], "merge": "auto" }
   ],
   "maxLines": 1000,
@@ -85,6 +86,14 @@ so give the box nothing else worth stealing.
   "ownerSelfApproval": true
 }
 ```
+
+A rule's paths match the files an attempt changes, and the first matching rule decides for each file. A `"human"` rule
+can name `approvers`: then only those people approve the files it matches. Each entry is an email, an `@domain`, a
+docket name, `role:<app role>` or `group:<group id>` (the last two come from single sign-on). An attempt touching
+files under several such rules needs one approval that satisfies each of them, so the approver must be on every list;
+the page says who may approve which files and greys Approve out for everyone else. Rules without `approvers` take any
+person, as before. A GitHub team (`@org/team`) is refused: docket cannot read GitHub teams, so map the team to an app
+role or group in your identity provider.
 
 ### Your existing CI (GitHub Actions)
 
@@ -106,6 +115,16 @@ The pull request is a draft where the plan allows it. Workflows that skip drafts
 skipped fail the attempt instead, for repositories where a required check must always run; under `"*"` skipped checks
 are never required. Either way, a named check that was skipped is marked as skipped in the evidence, on the review page
 and in `docket show`, with the likely cause, so a check that never ran is not mistaken for one that passed.
+
+`"mustRun"` is the narrower tool: a check that may not skip when the change touches certain paths, while it still may
+for the rest.
+
+```json
+"ci": { "github": ["test", "validate"], "mustRun": { "validate": ["force-app/**"] } }
+```
+
+Here a change under `force-app/` fails if `validate` reports skipped (or never reports at all, under `"*"`), and a
+docs-only change still merges when it skips.
 
 Local `checks` still run first when there are any; GitHub CI alone counts as evidence. Because GitHub runs the
 workflow files of the commit it is given, a change to `.github/**` always needs a person when `ci` is set. Evidence
@@ -267,7 +286,10 @@ All under `/v1/`, with `Authorization: Bearer <token>`, JSON in and out.
   checks run on the merge with the newest base, not because docket understands code.
 - Overlap warnings compare path globs by their literal prefixes. They are a hint, not a lock.
 - Single sign-on sessions live in the server's memory, so a restart signs people out of the page. Tokens survive.
-  Owner status from SSO is read at sign-in and baked into a CLI token for its 90 days.
+  Owner status, roles and groups from SSO are read at sign-in and baked into a CLI token for its 90 days, so a role
+  removed in the identity provider still approves through that token until it expires or is revoked.
+- An approval needs one person who is on every `approvers` list the attempt touches. Split the work into separate
+  intents when no single person is.
 - The isolation of checks is a separate Unix user inside one container. It keeps the token and the data away from
   checks. It is not a VM: don't run checks you would not run in CI.
 

@@ -6,7 +6,7 @@ import { git, run, revParse } from './git.js';
 import { REFS, BRANCH_PREFIX, NAME } from './name.js';
 import { Store } from './store.js';
 import { OpLog } from './log.js';
-import { loadPolicy, verdict, PolicyError } from './policy.js';
+import { loadPolicy, verdict, PolicyError, approversFor, missingApprovals, mustRunFor } from './policy.js';
 import { runChecks } from './checks.js';
 import { githubRepo, waitForGithub, openCiPull, closeCiPull, openLandingPull, updatePullBody, enqueue, landingState } from './github.js';
 import { matchesAny } from './glob.js';
@@ -198,6 +198,9 @@ export class Engine {
     const a = this.attempt(attemptId);
     if (!a) throw missing(`no attempt ${attemptId}`);
     if (a.status !== 'awaiting-approval') throw conflict(`attempt ${attemptId} is ${a.status}, not awaiting approval`);
+    // A rule can say who approves its files (docket.json "approvers"): the approver has to match every such rule.
+    const missing = missingApprovals(by, a.evidence?.approvers);
+    if (missing.length) throw forbidden(`${by.name} may not approve this: ${missing.map((n) => `${n.files.slice(0, 3).join(', ')}${n.fileCount > 3 ? ` and ${n.fileCount - 3} more` : ''} need${n.fileCount === 1 ? 's' : ''} one of ${n.approvers.join(', ')}`).join('; ')}`);
     const self = a.agent === by.name;
     if (self) {
       if (!by.owner) throw forbidden('nobody approves their own work (owners can: docket token owner <name> on the server)');
@@ -206,7 +209,8 @@ export class Engine {
       try { allowed = this.policy(intent?.base ?? this.defaultBranch()).ownerSelfApproval; } catch { allowed = false; }
       if (!allowed) throw forbidden('docket.json sets ownerSelfApproval to false: another person has to approve');
     }
-    const next = this.#set(a, 'queued', { approval: { by: by.name, self, at: this.now(), headSha: a.headSha } });
+    const who = { name: by.name, email: by.email ?? null, roles: by.roles ?? [], groups: by.groups ?? [] };
+    const next = this.#set(a, 'queued', { approval: { by: by.name, self, at: this.now(), headSha: a.headSha, who } });
     this.emit('approved', { intent: a.intent, attempt: a.id, by: by.name, self, head: a.headSha });
     return next;
   }
@@ -355,6 +359,7 @@ export class Engine {
       return this.emit('rejected', { intent: a.intent, attempt: a.id, agent: a.agent, reason: 'protected path' });
     }
     const needsHuman = v.mode === 'human' || v.mode === 'never';
+    const approvers = approversFor(files, policy);
 
     // The merge result is what gets judged, never the branch alone.
     const tree = run(['merge-tree', '--write-tree', '--name-only', '--no-messages', baseSha, head], { cwd: this.cwd });
@@ -379,7 +384,7 @@ export class Engine {
     } else {
       checked = await runChecks(draft, policy.checks, { cwd: this.cwd, base: baseSha, baseName: intent.base, env: { DOCKET_INTENT: intent.id, DOCKET_ATTEMPT: a.id, DOCKET_BASE: intent.base } });
       if (checked.ok && policy.ci) {
-        const ci = await this.#githubCi({ a, intent, draft, policy, head });
+        const ci = await this.#githubCi({ a, intent, draft, policy, head, files });
         checked = { ok: ci.ok, results: [...checked.results, ...ci.results] };
       }
     }
@@ -389,14 +394,16 @@ export class Engine {
     const evidence = {
       at: this.now(), baseSha, head, mergeTree: treeSha, files: files.slice(0, 200), fileCount: files.length, lines,
       checks: checked.results.map(({ name, code, timedOut, ms, output, skipped }) => ({ name, code, timedOut, ms, ...(skipped ? { skipped: true } : {}), ...(code === 0 && !skipped ? {} : { output }) })),
-      passed: checked.ok, verdict: v.mode, because: v.because.slice(0, 20), ...(checked.reused ? { reusedFrom: prior.at } : {}),
+      passed: checked.ok, verdict: v.mode, because: v.because.slice(0, 20), ...(approvers.length ? { approvers } : {}), ...(checked.reused ? { reusedFrom: prior.at } : {}),
     };
     if (!checked.ok) {
       const failed = checked.results.find((r) => r.timedOut || r.code !== 0) ?? checked.results.at(-1);
       this.#set(a, 'failed', { evidence, reason: `check "${failed.name}" ${failed.timedOut ? 'timed out' : `exited ${failed.code}`}` });
       return this.emit('failed', { intent: a.intent, attempt: a.id, agent: a.agent, check: failed.name, reason: 'checks failed' });
     }
-    if (needsHuman && !(a.approval && a.approval.headSha === head)) {
+    // An approval counts for the head it was given on, and only while its approver still satisfies the base's rules.
+    const approved = a.approval && a.approval.headSha === head && !missingApprovals(a.approval.who ?? { name: a.approval.by }, approvers).length;
+    if (needsHuman && !approved) {
       this.#set(a, 'awaiting-approval', { evidence });
       return this.emit('awaiting-approval', { intent: a.intent, attempt: a.id, agent: a.agent, because: v.because.slice(0, 5) });
     }
@@ -430,7 +437,7 @@ export class Engine {
    * Run the repository's GitHub workflows on the merge result: push it to docket/ci/<attempt>, open a pull request from
    * it (unless the trigger is push), wait for the required check runs, then clean up.
    */
-  async #githubCi({ a, intent, draft, policy, head }) {
+  async #githubCi({ a, intent, draft, policy, head, files }) {
     const repo = githubRepo(this.cwd, this.remote);
     if (!repo) return { ok: false, results: [{ name: 'github', code: 1, timedOut: false, ms: 0, output: 'docket.json asks for GitHub CI, but the remote is not on github.com (set DOCKET_GITHUB_REPO=owner/name)' }] };
     const branch = `${BRANCH_PREFIX}ci/${a.id}`;
@@ -445,7 +452,7 @@ export class Engine {
         });
       }
       const stillWanted = () => { const now = this.attempt(a.id); return now?.status === 'verifying' && now.headSha === head; };
-      return await waitForGithub({ repo, sha: draft, required: policy.ci.github, timeoutSec: policy.ci.timeoutSec, stillWanted, skipped: policy.ci.skipped, draftPull: !!pull?.draft });
+      return await waitForGithub({ repo, sha: draft, required: policy.ci.github, timeoutSec: policy.ci.timeoutSec, stillWanted, skipped: policy.ci.skipped, draftPull: !!pull?.draft, mustRun: mustRunFor(files, policy) });
     } catch (e) {
       // A missing permission or a GitHub error is the attempt's answer, not a reason to retry forever.
       return { ok: false, results: [{ name: 'github', code: 1, timedOut: false, ms: 0, output: e.message }] };
