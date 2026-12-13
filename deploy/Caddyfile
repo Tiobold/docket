@@ -1,0 +1,5 @@
+# Caddy gets and renews the HTTPS certificate for this name by itself (the DNS record must already point here).
+{$DOCKET_DOMAIN} {
+	encode gzip
+	reverse_proxy docket:8788
+}

@@ -1,0 +1,149 @@
+# docket
+
+Version control for autonomous agents, on top of git.
+
+Git assumes a person at a keyboard: they pick a branch, push when they think it's ready, open a pull request, wait for
+someone to look. Agents work differently. There are many of them, they work in parallel, they never get tired of
+redoing work, and nobody should have to read every diff they produce. Docket keeps git as the storage and replaces
+the workflow around it:
+
+- **Intents, not branches.** Work starts as an intent: what should be true when it is done, optionally scoped to paths.
+  Overlapping open intents are flagged when they are filed.
+- **Attempts under a lease.** An agent takes an attempt at an intent and gets its own branch from the newest base, plus
+  a lease that cannot be extended. Several agents (or models) can race on the same intent: the first attempt that
+  merges wins, the rest are superseded and archived, not lost.
+- **The merge result is what gets judged.** Submitting puts the attempt in a queue. The queue merges it onto the newest
+  base and checks the result against the intent's scope, the agent's token scope and the size limit. Then it runs the
+  repository's checks on that merge result, not on the branch alone. The outcome is the evidence.
+- **Risk tiers per path.** `docket.json` on the base branch says which paths merge on evidence alone, which also need
+  a person, and which agents may never touch. The rules come from the base, so a change cannot rewrite the rules it is
+  judged by. With no checks there is no evidence, so nothing merges without a person.
+- **Conflicts go back to the agent.** If the base moved, the attempt returns with the conflicting files and the next
+  steps. A person is never asked to resolve an agent's conflict.
+- **Identities the server issues.** Every agent and person gets a named token, optionally scoped to paths and a maximum
+  change size. Only people approve, reject and revert, and nobody approves their own work.
+- **Everything is in the repository.** State lives under `refs/docket/*` and every step is a commit on
+  `refs/docket/log`, an append-only log you can read with `git log refs/docket/log`. A new server on a new machine picks
+  up where the old one stopped.
+- **API and MCP first.** Agents use the HTTP API or `docket mcp` (an MCP server on stdio). Every response says what to
+  do next, and agents wait on a long-poll for the outcome instead of polling.
+
+Merges land as normal commits (squash by default) with trailers:
+
+```
+Fix the login timeout
+
+Docket-Intent: 4f2a9c
+Docket-Attempt: 81be03
+Docket-Agent: claude (claude-opus)
+Docket-Evidence: tests, lint passed on the merge result
+Docket-Approved-By: ana
+```
+
+## How it runs
+
+One `docket serve` per repository, on any machine that can push to it. It keeps a bare mirror, runs the queue, and
+pushes merges, branches and its own state to the remote. The remote can be GitHub, GitLab, or any git host:
+docket needs a git URL and push access, nothing else. See [deploy/HETZNER.md](deploy/HETZNER.md) for a complete setup
+on a small VPS with Docker and automatic HTTPS.
+
+Checks run the change's own code, so docket treats them as hostile. They run on a plain copy of the merge result
+(not a worktree of the server's mirror), with a minimal environment that never includes the server's own (so never
+`DOCKET_GIT_TOKEN`). In the Docker image they run as an unprivileged user who cannot read the data directory or the
+server's process. Anything a check leaves running is killed when it exits. They still have the network and the CPU,
+so give the box nothing else worth stealing.
+
+## docket.json
+
+```json
+{
+  "checks": [
+    { "name": "tests", "run": "npm ci && npm test", "timeoutSec": 900 }
+  ],
+  "rules": [
+    { "paths": [".github/**", "docket.json"], "merge": "never" },
+    { "paths": ["migrations/**", "src/auth/**"], "merge": "human" },
+    { "paths": ["**"], "merge": "auto" }
+  ],
+  "maxLines": 1000,
+  "leaseHours": 4,
+  "maxAttempts": 3,
+  "mergeMethod": "squash"
+}
+```
+
+The first rule that matches a file decides how that file may merge, and the strictest file decides for the change.
+`never` stops agents only; a person's attempt that touches those paths waits for another person's approval.
+
+## Using it
+
+```sh
+# on the server
+docket token add ana --human
+docket token add claude --agent --paths 'src/**,test/**' --max-lines 400
+
+# anywhere
+docket login https://docket.example.com dk_...
+docket file "Fix the login timeout" --paths 'src/auth/**'
+docket start 4f2a9c --model claude-opus      # prints the branch and the next steps
+#   ...commit on the branch, git push...
+docket submit 81be03 --wait                  # merged, conflict, failed (with the check output) or awaiting-approval
+docket queue                                 # what waits for a person
+docket approve 81be03                        # people only
+docket revert 4f2a9c                         # people only: a revert commit on the base
+docket log
+```
+
+Every command takes `--json`.
+
+### MCP
+
+```json
+{
+  "mcpServers": {
+    "docket": {
+      "command": "docket",
+      "args": ["mcp"],
+      "env": { "DOCKET_URL": "https://docket.example.com", "DOCKET_TOKEN": "dk_..." }
+    }
+  }
+}
+```
+
+Tools: `docket_whoami`, `docket_list_intents`, `docket_file_intent`, `docket_show`, `docket_start_attempt`,
+`docket_submit` (waits for the verdict), `docket_wait`, `docket_abandon`, `docket_queue`. The server's instructions
+tell the agent the whole loop, so it needs no other prompt.
+
+### HTTP API
+
+All under `/v1/`, with `Authorization: Bearer <token>`, JSON in and out.
+
+| | |
+|---|---|
+| `GET /v1/whoami` | the token's identity |
+| `GET /v1/intents?status=open` · `POST /v1/intents` | list, file (`title`, `description`, `paths`, `base`) |
+| `GET /v1/intents/:id` | an intent with its attempts |
+| `POST /v1/intents/:id/attempts` | start an attempt (`model`) |
+| `POST /v1/intents/:id/abandon` · `/revert` | |
+| `GET /v1/attempts/:id` | status, evidence, conflict, `next` steps |
+| `POST /v1/attempts/:id/submit` · `/approve` · `/reject` · `/abandon` | |
+| `GET /v1/events?after=<seq>&wait=<s>&attempt=<id>` | long-poll for what happened |
+| `GET /v1/queue` · `GET /v1/log` | |
+
+## Honest limits
+
+- One server per repository, one merge at a time. That is a feature for correctness, and a limit for throughput: a
+  slow test suite is the queue's speed.
+- If the server's account must pass branch protection to push, give it a bypass. Otherwise every merge fails with the
+  remote's reason. Docket does not loop on a refused push.
+- Conflict detection is git's: textual. Two attempts that each pass alone and break together are caught because the
+  checks run on the merge with the newest base, not because docket understands code.
+- Overlap warnings compare path globs by their literal prefixes. They are a hint, not a lock.
+- The isolation of checks is a separate Unix user inside one container. It keeps the token and the data away from
+  checks. It is not a VM: don't run checks you would not run in CI.
+
+Requires Node 20+ and git 2.38+ (`git merge-tree --write-tree`). No npm dependencies.
+
+## License
+
+MIT

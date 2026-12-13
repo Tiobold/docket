@@ -1,0 +1,420 @@
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { git, run, revParse } from './git.js';
+import { REFS, BRANCH_PREFIX, NAME } from './name.js';
+import { Store } from './store.js';
+import { OpLog } from './log.js';
+import { loadPolicy, verdict, PolicyError } from './policy.js';
+import { runChecks } from './checks.js';
+import { matchesAny } from './glob.js';
+
+// The model, in one paragraph. Work starts as an INTENT ("fix the login timeout", optionally scoped to paths). Agents
+// take ATTEMPTS at it: each gets its own branch from the latest base and a lease that cannot be extended. Several
+// attempts may race; the first one the queue accepts wins and the rest are superseded. Submitting an attempt puts it in
+// the QUEUE, which judges what would actually land: the merge of the attempt onto the newest base, checked against the
+// scope it was given and the base branch's docket.json, then run through the checks. That result is the EVIDENCE.
+// Evidence alone merges low-risk paths; risky paths also need a human approval; some paths never merge from an agent.
+// A conflict is not a human's problem: the attempt goes back to its agent to redo against the new base.
+
+const INTENT = `${REFS}intent/`;
+const ATTEMPT = `${REFS}attempt/`;
+const ARCHIVE = `${REFS}archive/`;
+
+export const ACTIVE = ['working', 'queued', 'verifying', 'awaiting-approval', 'conflict', 'failed'];
+const SUBMITTABLE = ['working', 'conflict', 'failed', 'awaiting-approval'];
+const IN_FLIGHT = ['queued', 'verifying'];
+
+export class DocketError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+const bad = (m) => new DocketError(400, m);
+const forbidden = (m) => new DocketError(403, m);
+const missing = (m) => new DocketError(404, m);
+const conflict = (m) => new DocketError(409, m);
+
+const newId = () => randomBytes(3).toString('hex');
+const HOUR = 3600_000;
+
+/** Do two glob scopes possibly overlap? Compared by their literal prefixes: conservative, cheap, good enough to warn. */
+export function scopesOverlap(a, b) {
+  if (!a?.length || !b?.length) return true; // unscoped means the whole repository
+  const lit = (g) => g.replace(/^\//, '').split(/[*?[]/)[0];
+  return a.some((x) => b.some((y) => { const p = lit(x); const q = lit(y); return p.startsWith(q) || q.startsWith(p); }));
+}
+
+export class Engine {
+  constructor({ cwd, remote = 'origin', now = () => Date.now(), onEvent = () => {} }) {
+    this.cwd = cwd;
+    this.remote = remote;
+    this.now = now;
+    this.store = new Store(cwd, remote);
+    this.log = new OpLog(cwd, remote);
+    this.onEvent = onEvent;
+  }
+
+  emit(type, data) {
+    const e = this.log.append({ type, at: this.now(), ...data });
+    this.onEvent(e);
+    return e;
+  }
+
+  // ---- the mirror
+
+  /** Bring every branch up to date with the remote (branches deleted there go here too). */
+  sync() {
+    const head = run(['ls-remote', '--symref', this.remote, 'HEAD'], { cwd: this.cwd });
+    if (!head.ok) throw new DocketError(502, `cannot reach the remote: ${head.err.split('\n')[0]}`);
+    const f = run(['fetch', '--quiet', '--prune', this.remote, '+refs/heads/*:refs/heads/*'], { cwd: this.cwd });
+    if (!f.ok) throw new DocketError(502, `fetch failed: ${f.err.split('\n')[0]}`);
+    const m = head.out.match(/^ref: refs\/heads\/(\S+)\tHEAD/m);
+    if (m) run(['symbolic-ref', 'HEAD', `refs/heads/${m[1]}`], { cwd: this.cwd });
+  }
+
+  /** Load state written to the remote by an earlier server (a new machine, a restored backup). */
+  restore() {
+    run(['fetch', '--quiet', this.remote, `+${REFS}*:${REFS}*`], { cwd: this.cwd });
+    this.log = new OpLog(this.cwd, this.remote);
+  }
+
+  defaultBranch() {
+    const r = run(['symbolic-ref', '--short', '-q', 'HEAD'], { cwd: this.cwd });
+    return r.ok ? r.out.trim() : 'main';
+  }
+
+  // ---- reads
+
+  intent(id) { return this.store.get(INTENT + id); }
+  attempt(id) { return this.store.get(ATTEMPT + id); }
+  intents({ status } = {}) {
+    return this.store.list(INTENT).filter((i) => !status || i.status === status).sort((a, b) => b.createdAt - a.createdAt);
+  }
+  attempts({ intentId, status } = {}) {
+    return this.store.list(ATTEMPT).filter((a) => (!intentId || a.intent === intentId) && (!status || [].concat(status).includes(a.status))).sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /** An intent with its attempts, for people and agents alike. */
+  view(intentId) {
+    const i = this.intent(intentId);
+    if (!i) throw missing(`no intent ${intentId}`);
+    return { ...i, attempts: this.attempts({ intentId }) };
+  }
+
+  // ---- writes
+
+  file({ title, description = '', paths = null, base = null, by, leaseHours = null, maxAttempts = null }) {
+    if (!title || typeof title !== 'string' || !title.trim()) throw bad('an intent needs a title: what should be true when it is done');
+    if (paths !== null && (!Array.isArray(paths) || !paths.every((p) => typeof p === 'string' && p.trim()))) throw bad('paths is a list of globs');
+    base ||= this.defaultBranch();
+    if (!revParse(`refs/heads/${base}`, this.cwd)) throw bad(`no branch ${base} on the remote`);
+    const policy = this.policy(base);
+    const id = newId();
+    const overlaps = this.intents({ status: 'open' }).filter((o) => o.base === base && scopesOverlap(o.paths, paths)).map((o) => o.id);
+    const intent = {
+      id, title: title.trim().slice(0, 200), description: String(description).slice(0, 10_000), base,
+      paths: paths?.length ? paths.map((p) => p.trim()) : null, by: by.name, status: 'open', createdAt: this.now(),
+      leaseMs: Math.round((Number(leaseHours) > 0 ? Number(leaseHours) : policy.leaseHours) * HOUR),
+      maxAttempts: Math.round(Number(maxAttempts) > 0 ? Number(maxAttempts) : policy.maxAttempts),
+      expiresAt: this.now() + Math.round((Number(leaseHours) > 0 ? Number(leaseHours) : policy.leaseHours) * HOUR) * 3,
+      overlaps,
+    };
+    this.store.put(INTENT + id, intent);
+    this.emit('filed', { intent: id, title: intent.title, by: by.name, overlaps });
+    return intent;
+  }
+
+  /** Start an attempt: a branch on the remote at the newest base, and a lease. */
+  start({ intentId, by, model = null }) {
+    const intent = this.intent(intentId);
+    if (!intent) throw missing(`no intent ${intentId}`);
+    if (intent.status !== 'open') throw conflict(`intent ${intentId} is ${intent.status}`);
+    const active = this.attempts({ intentId, status: ACTIVE });
+    if (active.length >= intent.maxAttempts) throw conflict(`intent ${intentId} already has ${active.length} active attempts (max ${intent.maxAttempts}); wait or abandon one`);
+    this.sync();
+    const baseSha = revParse(`refs/heads/${intent.base}`, this.cwd);
+    if (!baseSha) throw conflict(`base branch ${intent.base} is gone`);
+    const id = newId();
+    const branch = `${BRANCH_PREFIX}${intentId}/${id}`;
+    const pushed = run(['push', '--quiet', this.remote, `${baseSha}:refs/heads/${branch}`], { cwd: this.cwd });
+    if (!pushed.ok) throw new DocketError(502, `could not create ${branch} on the remote: ${pushed.err.split('\n').pop()}`);
+    git(['update-ref', `refs/heads/${branch}`, baseSha], { cwd: this.cwd });
+    const attempt = {
+      id, intent: intentId, agent: by.name, kind: by.kind, model: model ? String(model).slice(0, 100) : null, branch, baseSha,
+      status: 'working', createdAt: this.now(), leaseExpiresAt: Math.min(this.now() + intent.leaseMs, intent.expiresAt),
+      scope: { paths: by.paths ?? null, maxLines: by.maxLines ?? null }, headSha: null, evidence: null, approval: null, history: [],
+    };
+    this.store.put(ATTEMPT + id, attempt);
+    this.emit('started', { intent: intentId, attempt: id, agent: by.name, model: attempt.model, branch });
+    return attempt;
+  }
+
+  #set(attempt, status, extra = {}) {
+    const next = { ...attempt, ...extra, status, history: [...attempt.history, { status, at: this.now() }].slice(-50) };
+    this.store.put(ATTEMPT + attempt.id, next);
+    return next;
+  }
+
+  #own(attemptId, by) {
+    const a = this.attempt(attemptId);
+    if (!a) throw missing(`no attempt ${attemptId}`);
+    if (a.agent !== by.name) throw forbidden(`attempt ${attemptId} belongs to ${a.agent}`);
+    return a;
+  }
+
+  /** Hand the branch's current tip to the queue. */
+  submit({ attemptId, by, notes = '' }) {
+    const a = this.#own(attemptId, by);
+    if (!SUBMITTABLE.includes(a.status)) throw conflict(`attempt ${attemptId} is ${a.status}: ${IN_FLIGHT.includes(a.status) ? 'already in the queue' : 'it cannot be submitted again'}`);
+    if (this.now() > a.leaseExpiresAt) throw conflict(`attempt ${attemptId}'s lease ran out`);
+    this.sync();
+    const head = revParse(`refs/heads/${a.branch}`, this.cwd);
+    if (!head) throw conflict(`${a.branch} is not on the remote: push it first`);
+    if (head === a.baseSha) throw conflict(`${a.branch} has no commits yet: push your work first`);
+    const keepApproval = a.approval?.headSha === head ? a.approval : null; // new code voids an approval
+    const next = this.#set(a, 'queued', { headSha: head, notes: String(notes).slice(0, 5000), submittedAt: this.now(), approval: keepApproval, conflict: null });
+    this.emit('submitted', { intent: a.intent, attempt: a.id, agent: a.agent, head });
+    return next;
+  }
+
+  approve({ attemptId, by }) {
+    if (by.kind !== 'human') throw forbidden('only people approve');
+    const a = this.attempt(attemptId);
+    if (!a) throw missing(`no attempt ${attemptId}`);
+    if (a.agent === by.name) throw forbidden('nobody approves their own work');
+    if (a.status !== 'awaiting-approval') throw conflict(`attempt ${attemptId} is ${a.status}, not awaiting approval`);
+    const next = this.#set(a, 'queued', { approval: { by: by.name, at: this.now(), headSha: a.headSha } });
+    this.emit('approved', { intent: a.intent, attempt: a.id, by: by.name, head: a.headSha });
+    return next;
+  }
+
+  reject({ attemptId, by, reason = '' }) {
+    if (by.kind !== 'human') throw forbidden('only people reject: agents abandon their own attempts');
+    const a = this.attempt(attemptId);
+    if (!a) throw missing(`no attempt ${attemptId}`);
+    if (!ACTIVE.includes(a.status)) throw conflict(`attempt ${attemptId} is ${a.status}`);
+    const next = this.#finish(a, 'rejected', { reason: `rejected by ${by.name}${reason ? `: ${reason}` : ''}` });
+    this.emit('rejected', { intent: a.intent, attempt: a.id, by: by.name, reason });
+    return next;
+  }
+
+  abandon({ id, by, reason = '' }) {
+    const a = this.attempt(id);
+    if (a) {
+      if (a.agent !== by.name && by.kind !== 'human') throw forbidden(`attempt ${id} belongs to ${a.agent}`);
+      if (!ACTIVE.includes(a.status)) throw conflict(`attempt ${id} is ${a.status}`);
+      const next = this.#finish(a, 'abandoned', { reason });
+      this.emit('abandoned', { intent: a.intent, attempt: id, by: by.name, reason });
+      return next;
+    }
+    const i = this.intent(id);
+    if (!i) throw missing(`nothing called ${id}`);
+    if (i.by !== by.name && by.kind !== 'human') throw forbidden(`intent ${id} was filed by ${i.by}`);
+    if (i.status !== 'open') throw conflict(`intent ${id} is ${i.status}`);
+    for (const x of this.attempts({ intentId: id, status: ACTIVE })) this.#finish(x, 'abandoned', { reason: 'its intent was abandoned' });
+    const next = { ...i, status: 'abandoned', closedAt: this.now(), reason };
+    this.store.put(INTENT + id, next);
+    this.emit('abandoned', { intent: id, by: by.name, reason });
+    return next;
+  }
+
+  /** End an attempt: keep its tip under refs/docket/archive (recoverable), delete its branch. */
+  #finish(a, status, extra = {}) {
+    const tip = revParse(`refs/heads/${a.branch}`, this.cwd);
+    if (tip && tip !== a.baseSha) {
+      git(['update-ref', ARCHIVE + a.id, tip], { cwd: this.cwd });
+      this.store.publish(ARCHIVE + a.id);
+    }
+    run(['push', '--quiet', this.remote, '--delete', a.branch], { cwd: this.cwd });
+    run(['update-ref', '-d', `refs/heads/${a.branch}`], { cwd: this.cwd });
+    return this.#set(a, status, { ...extra, endedAt: this.now() });
+  }
+
+  /** Leases and deadlines. Nothing in the queue is expired mid-flight. */
+  expire() {
+    const t = this.now();
+    const events = [];
+    for (const a of this.attempts({ status: ACTIVE })) {
+      if (IN_FLIGHT.includes(a.status) || t <= a.leaseExpiresAt) continue;
+      this.#finish(a, 'expired', { reason: 'its lease ran out' });
+      events.push(this.emit('expired', { intent: a.intent, attempt: a.id, agent: a.agent }));
+    }
+    for (const i of this.intents({ status: 'open' })) {
+      if (t <= i.expiresAt || this.attempts({ intentId: i.id, status: IN_FLIGHT }).length) continue;
+      for (const a of this.attempts({ intentId: i.id, status: ACTIVE })) this.#finish(a, 'expired', { reason: 'its intent expired' });
+      this.store.put(INTENT + i.id, { ...i, status: 'expired', closedAt: t });
+      events.push(this.emit('expired', { intent: i.id }));
+    }
+    return events;
+  }
+
+  policy(base) {
+    return loadPolicy(`refs/heads/${base}`, this.cwd);
+  }
+
+  /** Files and changed lines between base and head (as the merge would see them). */
+  #changes(baseSha, head) {
+    const out = git(['diff', '--numstat', '-z', '--no-renames', `${baseSha}...${head}`], { cwd: this.cwd });
+    const files = [];
+    let lines = 0;
+    for (const rec of out.split('\0').filter(Boolean)) {
+      const [add, del, path] = rec.split('\t');
+      files.push(path);
+      lines += (Number(add) || 0) + (Number(del) || 0);
+    }
+    return { files, lines };
+  }
+
+  /**
+   * Process the oldest queued attempt, start to finish. Returns the event it produced, or null when the queue is empty.
+   * The only await is the checks; afterwards the attempt is re-read, so an abandon or resubmit meanwhile wins.
+   */
+  async step() {
+    const next = this.attempts({ status: 'queued' }).sort((x, y) => (x.submittedAt ?? 0) - (y.submittedAt ?? 0))[0];
+    if (!next) return null;
+    try {
+      return await this.#judge(next);
+    } catch (e) {
+      // Infrastructure trouble (the remote is down, the disk is full): put it back and let the worker retry later.
+      const a = this.attempt(next.id);
+      if (a?.status === 'verifying') this.#set(a, 'queued', { lastError: e.message });
+      throw e;
+    }
+  }
+
+  /** After a restart nothing is really verifying: put those back in the queue. */
+  recover() {
+    for (const a of this.attempts({ status: 'verifying' })) this.#set(a, 'queued');
+  }
+
+  async #judge(next) {
+    let a = this.#set(next, 'verifying');
+    const intent = this.intent(a.intent);
+    if (!intent || intent.status !== 'open') {
+      this.#finish(a, 'superseded', { reason: `its intent is ${intent?.status ?? 'gone'}` });
+      return this.emit('superseded', { intent: a.intent, attempt: a.id });
+    }
+    this.sync();
+    const head = revParse(`refs/heads/${a.branch}`, this.cwd);
+    if (!head) {
+      this.#set(a, 'rejected', { reason: `${a.branch} is gone from the remote`, endedAt: this.now() });
+      return this.emit('rejected', { intent: a.intent, attempt: a.id, reason: 'branch gone' });
+    }
+    if (head !== a.headSha) a = this.#set(a, 'verifying', { headSha: head, approval: a.approval?.headSha === head ? a.approval : null });
+
+    const baseSha = revParse(`refs/heads/${intent.base}`, this.cwd);
+    if (!baseSha) {
+      this.#set(a, 'failed', { reason: `base branch ${intent.base} is gone` });
+      return this.emit('failed', { intent: a.intent, attempt: a.id, reason: 'base gone' });
+    }
+    let policy;
+    try { policy = this.policy(intent.base); } catch (e) {
+      if (!(e instanceof PolicyError)) throw e;
+      this.#set(a, 'failed', { reason: `${e.message} (fix it on ${intent.base}, then resubmit)` });
+      return this.emit('failed', { intent: a.intent, attempt: a.id, reason: e.message });
+    }
+
+    // Scope: what the intent allows, what this agent may touch, how big a change may be.
+    const { files, lines } = this.#changes(baseSha, head);
+    const refuse = (reason) => {
+      this.#set(a, 'failed', { reason, evidence: { files, lines, at: this.now() } });
+      return this.emit('failed', { intent: a.intent, attempt: a.id, agent: a.agent, reason });
+    };
+    if (!files.length) return refuse('no changes relative to the base: nothing to merge');
+    const outside = (globs) => (globs ? files.filter((f) => !matchesAny(f, globs)) : []);
+    if (outside(intent.paths).length) return refuse(`changes files outside the intent's paths (${intent.paths.join(', ')}): ${outside(intent.paths).slice(0, 5).join(', ')}`);
+    if (outside(a.scope.paths).length) return refuse(`${a.agent} may not change ${outside(a.scope.paths).slice(0, 5).join(', ')} (its token is scoped to ${a.scope.paths.join(', ')})`);
+    const maxLines = Math.min(policy.maxLines, a.scope.maxLines ?? Infinity);
+    if (lines > maxLines) return refuse(`${lines} changed lines is over the limit of ${maxLines}: split it into smaller intents`);
+    const v = verdict(files, policy);
+    if (v.mode === 'never' && a.kind === 'agent') {
+      this.#finish(a, 'rejected', { reason: `agents may not change ${v.because.slice(0, 5).join(', ')} (docket.json says never)` });
+      return this.emit('rejected', { intent: a.intent, attempt: a.id, agent: a.agent, reason: 'protected path' });
+    }
+    const needsHuman = v.mode === 'human' || v.mode === 'never';
+
+    // The merge result is what gets judged, never the branch alone.
+    const tree = run(['merge-tree', '--write-tree', '--name-only', '--no-messages', baseSha, head], { cwd: this.cwd });
+    if (!tree.ok && tree.status !== 1) throw new Error(`git merge-tree failed: ${tree.err}`);
+    if (!tree.ok) {
+      const conflicted = tree.out.split('\n').slice(1).filter(Boolean);
+      this.#set(a, 'conflict', { conflict: { baseSha, files: conflicted.slice(0, 50), at: this.now() } });
+      return this.emit('conflict', { intent: a.intent, attempt: a.id, agent: a.agent, baseSha, files: conflicted.slice(0, 20) });
+    }
+    const treeSha = tree.out.split('\n')[0];
+    const author = { GIT_AUTHOR_NAME: a.agent, GIT_AUTHOR_EMAIL: `${a.agent}@${NAME}.invalid` };
+    const trailers = [`${title(NAME)}-Intent: ${intent.id}`, `${title(NAME)}-Attempt: ${a.id}`, `${title(NAME)}-Agent: ${a.agent}${a.model ? ` (${a.model})` : ''}`];
+    const draft = git(['commit-tree', treeSha, '-p', baseSha, ...(policy.mergeMethod === 'merge' ? ['-p', head] : []), '-m', `${intent.title}\n\n${trailers.join('\n')}`], { cwd: this.cwd, env: author });
+
+    const checked = await runChecks(draft, policy.checks, { cwd: this.cwd, env: { DOCKET_INTENT: intent.id, DOCKET_ATTEMPT: a.id, DOCKET_BASE: intent.base } });
+    const now = this.attempt(a.id);
+    if (!now || now.status !== 'verifying' || now.headSha !== head) return this.emit('discarded', { intent: a.intent, attempt: a.id, reason: 'the attempt changed while its checks ran' });
+    a = now;
+    const evidence = {
+      at: this.now(), baseSha, head, mergeTree: treeSha, files: files.slice(0, 200), fileCount: files.length, lines,
+      checks: checked.results.map(({ name, code, timedOut, ms, output }) => ({ name, code, timedOut, ms, ...(code === 0 ? {} : { output }) })),
+      passed: checked.ok, verdict: v.mode, because: v.because.slice(0, 20),
+    };
+    if (!checked.ok) {
+      const failed = checked.results.at(-1);
+      this.#set(a, 'failed', { evidence, reason: `check "${failed.name}" ${failed.timedOut ? 'timed out' : `exited ${failed.code}`}` });
+      return this.emit('failed', { intent: a.intent, attempt: a.id, agent: a.agent, check: failed.name, reason: 'checks failed' });
+    }
+    if (needsHuman && !(a.approval && a.approval.headSha === head)) {
+      this.#set(a, 'awaiting-approval', { evidence });
+      return this.emit('awaiting-approval', { intent: a.intent, attempt: a.id, agent: a.agent, because: v.because.slice(0, 5) });
+    }
+
+    const final = git(['commit-tree', treeSha, '-p', baseSha, ...(policy.mergeMethod === 'merge' ? ['-p', head] : []), '-m',
+      `${intent.title}\n\n${[...trailers, `${title(NAME)}-Evidence: ${evidence.checks.length ? `${evidence.checks.map((c) => c.name).join(', ')} passed on the merge result` : 'no checks configured'}`, ...(a.approval ? [`${title(NAME)}-Approved-By: ${a.approval.by}`] : [])].join('\n')}`,
+    ], { cwd: this.cwd, env: author });
+    // A plain push is a fast-forward or nothing: if the base moved while we checked, requeue and judge again.
+    const pushed = run(['push', '--quiet', this.remote, `${final}:refs/heads/${intent.base}`], { cwd: this.cwd });
+    if (!pushed.ok) {
+      this.sync();
+      if (revParse(`refs/heads/${intent.base}`, this.cwd) !== baseSha) {
+        this.#set(a, 'queued', { evidence });
+        return this.emit('requeued', { intent: a.intent, attempt: a.id, reason: `${intent.base} moved while the checks ran` });
+      }
+      // The base did not move, so the remote refused us (branch protection, permissions). Retrying would loop forever.
+      const reason = `the remote refused the push to ${intent.base}: ${pushed.err.split('\n').filter(Boolean).pop() ?? 'no reason given'}. Give the server's account permission to push there (or a branch-protection bypass), then resubmit`;
+      this.#set(a, 'failed', { evidence, reason });
+      return this.emit('failed', { intent: a.intent, attempt: a.id, agent: a.agent, reason });
+    }
+    git(['update-ref', `refs/heads/${intent.base}`, final], { cwd: this.cwd });
+    this.#finish(a, 'merged', { evidence, mergeCommit: final });
+    for (const other of this.attempts({ intentId: intent.id, status: ACTIVE })) this.#finish(other, 'superseded', { reason: `attempt ${a.id} merged first` });
+    this.store.put(INTENT + intent.id, { ...intent, status: 'merged', closedAt: this.now(), mergedAttempt: a.id, mergeCommit: final, preBase: baseSha });
+    return this.emit('merged', { intent: intent.id, attempt: a.id, agent: a.agent, base: intent.base, commit: final, approvedBy: a.approval?.by ?? null });
+  }
+
+  /** Revert a merged intent: a revert commit on its base, pushed. Humans only. */
+  revert({ intentId, by }) {
+    if (by.kind !== 'human') throw forbidden('only people revert');
+    const i = this.intent(intentId);
+    if (!i) throw missing(`no intent ${intentId}`);
+    if (i.status !== 'merged') throw conflict(`intent ${intentId} is ${i.status}, not merged`);
+    this.sync();
+    const tip = revParse(`refs/heads/${i.base}`, this.cwd);
+    if (run(['merge-base', '--is-ancestor', i.mergeCommit, tip], { cwd: this.cwd }).status !== 0) throw conflict(`the merge is no longer on ${i.base}`);
+    const dir = mkdtempSync(join(tmpdir(), 'docket-revert-'));
+    git(['worktree', 'add', '--quiet', '--detach', dir, tip], { cwd: this.cwd });
+    let revert;
+    try {
+      const parents = git(['rev-list', '--parents', '-n1', i.mergeCommit], { cwd: this.cwd }).split(' ').length - 1;
+      const r = run(['revert', '--no-edit', ...(parents > 1 ? ['-m', '1'] : []), i.mergeCommit], { cwd: dir, env: { GIT_AUTHOR_NAME: by.name, GIT_AUTHOR_EMAIL: `${by.name}@${NAME}.invalid` } });
+      if (!r.ok) { run(['revert', '--abort'], { cwd: dir }); throw conflict(`reverting conflicts with later changes on ${i.base}: file a new intent to undo it`); }
+      revert = git(['rev-parse', 'HEAD'], { cwd: dir });
+    } finally {
+      run(['worktree', 'remove', '--force', dir], { cwd: this.cwd });
+    }
+    if (!run(['push', '--quiet', this.remote, `${revert}:refs/heads/${i.base}`], { cwd: this.cwd }).ok) throw conflict(`${i.base} moved; try again`);
+    git(['update-ref', `refs/heads/${i.base}`, revert], { cwd: this.cwd });
+    const next = { ...i, status: 'reverted', revertCommit: revert, revertedBy: by.name, revertedAt: this.now() };
+    this.store.put(INTENT + i.id, next);
+    this.emit('reverted', { intent: i.id, by: by.name, commit: revert });
+    return next;
+  }
+}
+
+const title = (s) => s[0].toUpperCase() + s.slice(1);

@@ -1,0 +1,40 @@
+# docker compose up -d --build, from this folder, with a .env next to it (see .env.example).
+services:
+  docket:
+    build: ..
+    init: true                      # reaps whatever the checks leave behind
+    restart: unless-stopped
+    environment:
+      DOCKET_REPO: ${DOCKET_REPO:?set DOCKET_REPO in .env}
+      DOCKET_GIT_TOKEN: ${DOCKET_GIT_TOKEN:?set DOCKET_GIT_TOKEN in .env}
+      DOCKET_CHECK_ENV: ${DOCKET_CHECK_ENV:-}
+    volumes:
+      - docket-data:/data
+    expose:
+      - "8788"                      # only Caddy reaches it
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8788/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      DOCKET_DOMAIN: ${DOCKET_DOMAIN:?set DOCKET_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data            # the HTTPS certificates
+      - caddy-config:/config
+    depends_on:
+      - docket
+
+volumes:
+  docket-data:
+  caddy-data:
+  caddy-config:
