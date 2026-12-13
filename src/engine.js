@@ -8,7 +8,7 @@ import { Store } from './store.js';
 import { OpLog } from './log.js';
 import { loadPolicy, verdict, PolicyError } from './policy.js';
 import { runChecks } from './checks.js';
-import { githubRepo, waitForGithub, openCiPull, closeCiPull } from './github.js';
+import { githubRepo, waitForGithub, openCiPull, closeCiPull, openLandingPull, updatePullBody, enqueue, landingState } from './github.js';
 import { matchesAny } from './glob.js';
 
 // The model, in one paragraph. Work starts as an INTENT ("fix the login timeout", optionally scoped to paths). Agents
@@ -23,9 +23,9 @@ const INTENT = `${REFS}intent/`;
 const ATTEMPT = `${REFS}attempt/`;
 const ARCHIVE = `${REFS}archive/`;
 
-export const ACTIVE = ['working', 'queued', 'verifying', 'awaiting-approval', 'conflict', 'failed'];
+export const ACTIVE = ['working', 'queued', 'verifying', 'awaiting-approval', 'landing', 'conflict', 'failed'];
 const SUBMITTABLE = ['working', 'conflict', 'failed', 'awaiting-approval'];
-const IN_FLIGHT = ['queued', 'verifying'];
+const IN_FLIGHT = ['queued', 'verifying', 'landing'];
 
 export class DocketError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -386,6 +386,8 @@ export class Engine {
       return this.emit('awaiting-approval', { intent: a.intent, attempt: a.id, agent: a.agent, because: v.because.slice(0, 5) });
     }
 
+    if (policy.land === 'github-merge-queue') return this.#land({ a, intent, evidence, trailers });
+
     const final = git(['commit-tree', treeSha, '-p', baseSha, ...(policy.mergeMethod === 'merge' ? ['-p', head] : []), '-m',
       `${intent.title}\n\n${[...trailers, `${title(NAME)}-Evidence: ${evidence.checks.length ? `${evidence.checks.map((c) => c.name).join(', ')} passed on the merge result` : 'no checks configured'}`, ...(a.approval ? [`${title(NAME)}-Approved-By: ${a.approval.by}${a.approval.self ? ' (self, owner)' : ''}`] : [])].join('\n')}`,
     ], { cwd: this.cwd, env: author });
@@ -438,12 +440,90 @@ export class Engine {
     }
   }
 
+  /** Hand an attempt to GitHub's merge queue: a pull request from its branch, queued. Status becomes landing. */
+  async #land({ a, intent, evidence, trailers }) {
+    const repo = githubRepo(this.cwd, this.remote);
+    const fail = (reason) => { this.#set(a, 'failed', { evidence, reason }); return this.emit('failed', { intent: a.intent, attempt: a.id, agent: a.agent, reason }); };
+    if (!repo) return fail('docket.json lands through GitHub\'s merge queue, but the remote is not on github.com');
+    // One attempt per intent in GitHub's queue: GitHub would happily merge two, and an intent is done once.
+    const rival = this.attempts({ intentId: a.intent, status: 'landing' }).find((x) => x.id !== a.id);
+    if (rival) return fail(`attempt ${rival.id} of this intent is already in GitHub's merge queue (#${rival.pull?.number}); if it is taken out, resubmit this one`);
+    const title = intent.title;
+    const body = [
+      intent.description || '',
+      `Landed by docket. Evidence: ${evidence.checks.length ? evidence.checks.map((c) => c.name).join(', ') : 'none from docket'}; GitHub's merge queue runs the required checks on the merge group.`,
+      '',
+      ...trailers,
+      ...(a.approval ? [`${title_(NAME)}-Approved-By: ${a.approval.by}${a.approval.self ? ' (self, owner)' : ''}`] : []),
+    ].join('\n').trim();
+    let pull;
+    try {
+      pull = a.pull && (await landingState({ repo, number: a.pull.number }).catch(() => null))?.state !== 'closed'
+        ? a.pull
+        : await openLandingPull({ repo, branch: a.branch, base: intent.base, title, body }).then((p) => ({ number: p.number, nodeId: p.node_id, url: p.html_url ?? null }));
+      if (pull === a.pull) await updatePullBody({ repo, number: pull.number, title, body }).catch(() => {});
+      const now = this.attempt(a.id);
+      if (!now || now.status !== 'verifying' || now.headSha !== a.headSha) return this.emit('discarded', { intent: a.intent, attempt: a.id, reason: 'the attempt changed while docket opened its pull request' });
+      const queued = await enqueue({ nodeId: pull.nodeId, head: a.headSha });
+      this.#set(a, 'landing', { evidence, pull, landing: { since: this.now(), state: queued, checkedAt: 0 } });
+      return this.emit('landing', { intent: a.intent, attempt: a.id, agent: a.agent, pull: pull.number, url: pull.url, state: queued });
+    } catch (e) {
+      if (pull) this.#set(a, 'verifying', { pull });
+      return fail(`could not hand it to GitHub's merge queue: ${e.message}`);
+    }
+  }
+
+  /**
+   * Check on attempts in GitHub's merge queue (at most every pollMs each). Merged: done, the others superseded.
+   * Taken out: back to the agent with GitHub's reason. Closed on GitHub: rejected.
+   */
+  async pollLanding({ pollMs = Number(process.env.DOCKET_LANDING_POLL_MS ?? 30_000) } = {}) {
+    const events = [];
+    for (const listed of this.attempts({ status: 'landing' })) {
+      const a = this.attempt(listed.id); // an earlier one in this loop may have superseded it
+      if (a?.status !== 'landing' || this.now() - (a.landing?.checkedAt ?? 0) < pollMs) continue;
+      const repo = githubRepo(this.cwd, this.remote);
+      let st;
+      try { st = await landingState({ repo, number: a.pull.number, since: a.landing.since - 60_000 }); } catch (e) {
+        this.#set(a, 'landing', { landing: { ...a.landing, checkedAt: this.now(), error: e.message } });
+        continue;
+      }
+      const now = this.attempt(a.id);
+      if (!now || now.status !== 'landing') continue;
+      const intent = this.intent(a.intent);
+      if (st.state === 'queued' || st.state === 'waiting') {
+        this.#set(now, 'landing', { landing: { ...now.landing, checkedAt: this.now(), state: st.state, position: st.position ?? null, error: null } });
+        continue;
+      }
+      if (st.state === 'merged') {
+        try { this.sync(); } catch { /* the merge happened on GitHub either way */ }
+        this.#finish(now, 'merged', { mergeCommit: st.mergeCommit });
+        for (const other of this.attempts({ intentId: intent.id, status: ACTIVE })) this.#finish(other, 'superseded', { reason: `attempt ${now.id} merged first` });
+        this.store.put(INTENT + intent.id, { ...intent, status: 'merged', closedAt: this.now(), mergedAttempt: now.id, mergeCommit: st.mergeCommit, via: 'github-merge-queue', pull: now.pull.number });
+        events.push(this.emit('merged', { intent: intent.id, attempt: now.id, agent: now.agent, base: intent.base, commit: st.mergeCommit, via: 'github-merge-queue', pull: now.pull.number, approvedBy: now.approval?.by ?? null, selfApproved: !!now.approval?.self }));
+        continue;
+      }
+      if (st.state === 'closed') {
+        this.#finish(now, 'rejected', { reason: `pull request #${now.pull.number} was closed on GitHub` });
+        events.push(this.emit('rejected', { intent: now.intent, attempt: now.id, reason: 'pull request closed on GitHub' }));
+        continue;
+      }
+      // Taken out of the queue: the agent's turn again. The pull request stays open; resubmitting queues it again.
+      const isConflict = /conflict/i.test(st.reason);
+      const reason = `GitHub's merge queue took pull request #${now.pull.number} out: ${st.reason}`;
+      this.#set(now, isConflict ? 'conflict' : 'failed', { reason, ...(isConflict ? { conflict: { baseSha: null, files: [], at: this.now() } } : {}), landing: { ...now.landing, checkedAt: this.now(), state: 'removed' } });
+      events.push(this.emit(isConflict ? 'conflict' : 'failed', { intent: now.intent, attempt: now.id, agent: now.agent, reason }));
+    }
+    return events;
+  }
+
   /** Revert a merged intent: a revert commit on its base, pushed. Humans only. */
   revert({ intentId, by }) {
     if (by.kind !== 'human') throw forbidden('only people revert');
     const i = this.intent(intentId);
     if (!i) throw missing(`no intent ${intentId}`);
     if (i.status !== 'merged') throw conflict(`intent ${intentId} is ${i.status}, not merged`);
+    if (i.via === 'github-merge-queue') throw conflict(`${i.base} is protected and landed this through pull request #${i.pull}: use GitHub's Revert button on it, or file an intent to undo it`);
     this.sync();
     const tip = revParse(`refs/heads/${i.base}`, this.cwd);
     if (run(['merge-base', '--is-ancestor', i.mergeCommit, tip], { cwd: this.cwd }).status !== 0) throw conflict(`the merge is no longer on ${i.base}`);
@@ -468,3 +548,4 @@ export class Engine {
 }
 
 const title = (s) => s[0].toUpperCase() + s.slice(1);
+const title_ = title;

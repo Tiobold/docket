@@ -108,3 +108,89 @@ function toResult(s, started, timedOut = false) {
     output: s.pass ? '' : `${s.name}: ${pending ? (timedOut ? `still ${s.conclusion} when docket stopped waiting` : s.conclusion) : s.conclusion}${s.url ? `\n${s.url}` : ''}`,
   };
 }
+
+// ---- landing through GitHub's merge queue
+//
+// docket opens a pull request from the attempt's own branch and adds it to the queue. GitHub tests it on top of what is
+// ahead of it and merges it or takes it out; docket watches the pull request and reports back. Branch protection stays
+// on: the server's token needs no bypass, because every merge is a pull request merged by GitHub.
+
+async function graphql(query, variables) {
+  const base = (process.env.DOCKET_GITHUB_API || 'https://api.github.com').replace(/\/+$/, '');
+  const url = process.env.DOCKET_GITHUB_GRAPHQL || (base === 'https://api.github.com' ? 'https://api.github.com/graphql' : `${base}/graphql`);
+  const token = process.env.DOCKET_GIT_TOKEN;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'User-Agent': 'docket', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: JSON.stringify({ query, variables }),
+  });
+  if (!res.ok) throw new Error(`GitHub GraphQL answered ${res.status}${res.status === 401 || res.status === 403 ? ': check the server token\'s Pull requests and Contents permissions' : ''}`);
+  const data = await res.json();
+  if (data.errors?.length) {
+    const e = new Error(data.errors.map((x) => x.message).join('; '));
+    e.graphql = true;
+    throw e;
+  }
+  return data.data;
+}
+
+/** Open (or find again) the pull request for an attempt's branch. */
+export async function openLandingPull({ repo, branch, base, title, body }) {
+  try {
+    return await api(`/repos/${repo}/pulls`, { method: 'POST', body: { title: title.slice(0, 250), head: branch, base, body } });
+  } catch (e) {
+    if (e.status !== 422 || !/already exists/i.test(e.message)) throw e;
+    const [owner] = repo.split('/');
+    const open = await api(`/repos/${repo}/pulls?state=open&head=${encodeURIComponent(`${owner}:${branch}`)}`);
+    if (!open?.[0]) throw e;
+    return open[0];
+  }
+}
+
+export async function updatePullBody({ repo, number, title, body }) {
+  await api(`/repos/${repo}/pulls/${number}`, { method: 'PATCH', body: { title: title.slice(0, 250), body } });
+}
+
+/**
+ * Put a pull request in the merge queue. If GitHub will not take it yet (a required review, a required check that runs
+ * on pull requests), turn on auto-merge instead: GitHub then queues it as soon as it can. Returns 'queued' or 'waiting'.
+ */
+export async function enqueue({ nodeId, head }) {
+  try {
+    await graphql('mutation Enqueue($id: ID!, $head: GitObjectID) { enqueuePullRequest(input: { pullRequestId: $id, expectedHeadOid: $head }) { mergeQueueEntry { state position } } }', { id: nodeId, head });
+    return 'queued';
+  } catch (first) {
+    if (!first.graphql) throw first;
+    try {
+      await graphql('mutation AutoMerge($id: ID!, $head: GitObjectID) { enablePullRequestAutoMerge(input: { pullRequestId: $id, expectedHeadOid: $head }) { pullRequest { number } } }', { id: nodeId, head });
+      return 'waiting';
+    } catch (second) {
+      throw new Error(`GitHub would not queue the pull request: ${first.message}; nor turn on auto-merge: ${second.message}. Is the merge queue enabled for the base branch, and "Allow auto-merge" on in the repository settings?`);
+    }
+  }
+}
+
+/**
+ * Where a landing pull request stands: { state: 'merged'|'closed'|'queued'|'waiting'|'removed', mergeCommit, reason,
+ * position, url }. `since` (ms) ignores removals from before docket queued it this time.
+ */
+export async function landingState({ repo, number, since = 0 }) {
+  const [owner, name] = repo.split('/');
+  const d = await graphql(`query Landing($owner: String!, $name: String!, $number: Int!) {
+    repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+      state merged url headRefOid mergeCommit { oid }
+      mergeQueueEntry { state position }
+      autoMergeRequest { enabledAt }
+      timelineItems(last: 10, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { createdAt reason } } }
+    } } }`, { owner, name, number });
+  const pr = d?.repository?.pullRequest;
+  if (!pr) throw new Error(`pull request #${number} is gone`);
+  const url = pr.url;
+  if (pr.merged) return { state: 'merged', mergeCommit: pr.mergeCommit?.oid ?? null, url };
+  if (pr.state === 'CLOSED') return { state: 'closed', url };
+  if (pr.mergeQueueEntry) return { state: 'queued', position: pr.mergeQueueEntry.position, url };
+  const removed = (pr.timelineItems?.nodes ?? []).filter((n) => n?.createdAt && Date.parse(n.createdAt) >= since).pop();
+  if (removed) return { state: 'removed', reason: removed.reason || 'removed from the merge queue', url };
+  if (pr.autoMergeRequest) return { state: 'waiting', url };
+  return { state: 'removed', reason: 'left the merge queue (a new push to the branch, or someone took it out)', url };
+}

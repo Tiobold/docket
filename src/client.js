@@ -87,7 +87,7 @@ export class Client {
     let { seq } = await this.events({ after: Number.MAX_SAFE_INTEGER });
     for (;;) {
       const a = await this.attempt(attemptId);
-      if (!['queued', 'verifying'].includes(a.status)) return a;
+      if (!['queued', 'verifying', 'landing'].includes(a.status)) return a;
       const left = Math.ceil((deadline - Date.now()) / 1000);
       if (left <= 0) return a;
       const r = await this.events({ after: seq, wait: Math.min(left, 55), attempt: attemptId });

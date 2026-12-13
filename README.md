@@ -104,6 +104,42 @@ is not gathered twice: an approval after a passing run merges without running CI
 The server's GitHub token then also needs **Pull requests: read and write**, **Checks: read** and **Commit
 statuses: read**. To let changes to `.github/workflows` merge at all, it needs **Workflows: read and write** too.
 
+### Landing through GitHub's merge queue
+
+For repositories where `main` is protected and uses GitHub's merge queue:
+
+```json
+"land": "github-merge-queue"
+```
+
+docket stays the way in: intents, leases, attempts, scope, risk tiers, approvals and the log work as above. When an
+attempt passes them, docket opens a pull request from the attempt's branch (its description carries the
+`Docket-*` lines) and adds it to the merge queue. GitHub tests it on top of everything ahead of it and merges it, or
+takes it out. docket watches the pull request: merged is merged, taken out goes back to the agent with GitHub's reason
+(a conflict as a conflict), closed on GitHub is a rejection. Resubmitting queues the same pull request again.
+
+- Branch protection stays on, and docket's token needs no bypass: every merge is a pull request merged by GitHub.
+- GitHub tests several queued pull requests at once, so throughput is GitHub's, not one-at-a-time.
+- One attempt per intent is in the queue at a time, since GitHub would merge two.
+- If the ruleset requires a review, docket turns on auto-merge instead: the pull request joins the queue when
+  someone approves it on GitHub. A docket approval does not count as a GitHub review.
+- Reverts go through GitHub's Revert button, since docket cannot push to a protected branch.
+
+On GitHub:
+
+1. The base branch's ruleset (or branch protection) has **Require merge queue** and the required status checks.
+2. Every workflow that provides a required check also runs on `merge_group`:
+   ```yaml
+   on:
+     pull_request:
+     merge_group:
+   ```
+3. Settings → General: **Allow auto-merge** on (needed only when reviews are required), and for squash merges,
+   default commit message **Pull request title and description**, so the `Docket-*` lines land in the commit.
+4. The server's token: **Contents: read and write**, **Pull requests: read and write**.
+
+GitHub offers the merge queue on organization repositories: public ones, and private ones on GitHub Enterprise Cloud.
+
 The first rule that matches a file decides how that file may merge, and the strictest file decides for the change.
 `never` stops agents only; a person's attempt that touches those paths waits for another person's approval, or for
 the owner's own approval when an owner submitted it. Once you are more than one person, set `ownerSelfApproval` to

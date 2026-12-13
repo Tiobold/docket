@@ -50,7 +50,9 @@ GitHub → Settings → Developer settings → Personal access tokens → **Fine
 - Permissions: **Contents: Read and write**. Metadata: Read-only is added automatically.
 - If `docket.json` uses GitHub CI (`"ci": { "github": [...] }`), also: **Pull requests: Read and write**, **Checks:
   Read-only**, **Commit statuses: Read-only**. To let changes to `.github/workflows` merge, **Workflows: Read and
-  write**. Nothing else.
+  write**.
+- If `docket.json` lands through GitHub's merge queue (`"land": "github-merge-queue"`): **Contents: Read and write**
+  and **Pull requests: Read and write**, and no branch-protection bypass. Nothing else.
 - Expiration: your call; when it expires, merges stop with a clear error until you replace it.
 
 Better still, create it on a separate machine account rather than your own, so docket's pushes are clearly not yours

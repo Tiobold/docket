@@ -125,7 +125,7 @@ export async function startServer({ dataDir, url, port = 8788, host = '127.0.0.1
     }
     if (GET && path === '/v1/log') return send(res, 200, { log: engine.log.read(Math.min(Number(q.get('limit') ?? 50), 500)) });
     if (GET && path === '/v1/queue') {
-      return send(res, 200, { queue: engine.attempts({ status: ['queued', 'verifying'] }).map(brief), waiting: engine.attempts({ status: 'awaiting-approval' }).map(brief), busy });
+      return send(res, 200, { queue: engine.attempts({ status: ['queued', 'verifying', 'landing'] }).map(brief), waiting: engine.attempts({ status: 'awaiting-approval' }).map(brief), busy });
     }
     throw new DocketError(404, 'no such endpoint');
   }
@@ -156,6 +156,7 @@ export async function startServer({ dataDir, url, port = 8788, host = '127.0.0.1
         again = false;
         engine.expire();
         while (!stopped && (await engine.step())) { /* next */ }
+        if (!stopped) await engine.pollLanding();
       } while (again && !stopped);
     } catch (e) {
       log(`worker: ${e.message}`);
@@ -194,6 +195,7 @@ function withHowTo(a, url, by = null) {
     failed: ['read "reason" and "evidence.checks[].output"', `fix it on ${a.branch}, push, then ${NAME} submit ${a.id}`],
     'awaiting-approval': approving,
     queued: ['nothing: wait for the next event'],
+    landing: [`nothing: GitHub's merge queue has it${a.pull ? ` (pull request #${a.pull.number})` : ''}. Wait for the event: merged, or back to you with GitHub's reason`],
     verifying: ['nothing: the checks are running on the merge result'],
   }[a.status];
   return steps ? { ...a, remoteUrl: url, next: steps } : a;
@@ -210,6 +212,7 @@ export function describe(e) {
     case 'awaiting-approval': return `✋ attempt ${e.attempt} passed its checks and needs a person: ${(e.because ?? []).join(', ')}`;
     case 'approved': return `✅ attempt ${e.attempt} approved${who}${e.self ? ' (self-approved, as owner)' : ''}`;
     case 'merged': return `🔀 intent ${e.intent} merged into ${e.base}: attempt ${e.attempt} by ${e.agent}${e.approvedBy ? `, ${e.selfApproved ? 'self-approved by' : 'approved by'} ${e.approvedBy}` : ''}`;
+    case 'landing': return `🛬 attempt ${e.attempt} handed to GitHub's merge queue as #${e.pull}${e.state === 'waiting' ? ' (auto-merge on: it queues once GitHub allows)' : ''}`;
     case 'requeued': return `↩️ attempt ${e.attempt} requeued: ${e.reason}`;
     default: return `${e.type} ${e.intent ?? ''} ${e.attempt ?? ''}${who}`.trim();
   }
