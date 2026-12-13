@@ -93,7 +93,7 @@ export async function startServer({ dataDir, url, port = 8788, host = '127.0.0.1
     if (GET && (m = path.match(/^\/v1\/intents\/([^/]+)$/))) return send(res, 200, engine.view(id(m[1])));
     if (POST && (m = path.match(/^\/v1\/intents\/([^/]+)\/attempts$/))) {
       const b = await bodyOf(req);
-      return send(res, 201, withHowTo(engine.start({ intentId: id(m[1]), by, model: b.model ?? null }), readConfig(dataDir).url));
+      return send(res, 201, withHowTo(engine.start({ intentId: id(m[1]), by, model: b.model ?? null }), readConfig(dataDir).url, by));
     }
     if (POST && (m = path.match(/^\/v1\/intents\/([^/]+)\/(abandon|revert)$/))) {
       const b = await bodyOf(req);
@@ -102,7 +102,7 @@ export async function startServer({ dataDir, url, port = 8788, host = '127.0.0.1
     if (GET && (m = path.match(/^\/v1\/attempts\/([^/]+)$/))) {
       const a = engine.attempt(id(m[1]));
       if (!a) throw new DocketError(404, `no attempt ${m[1]}`);
-      return send(res, 200, withHowTo(a, readConfig(dataDir).url));
+      return send(res, 200, withHowTo(a, readConfig(dataDir).url, by));
     }
     if (POST && (m = path.match(/^\/v1\/attempts\/([^/]+)\/(submit|approve|reject|abandon)$/))) {
       const b = await bodyOf(req);
@@ -112,7 +112,7 @@ export async function startServer({ dataDir, url, port = 8788, host = '127.0.0.1
           : m[2] === 'reject' ? engine.reject({ attemptId, by, reason: b.reason ?? '' })
             : engine.abandon({ id: attemptId, by, reason: b.reason ?? '' });
       kick();
-      return send(res, 200, withHowTo(r, readConfig(dataDir).url));
+      return send(res, 200, withHowTo(r, readConfig(dataDir).url, by));
     }
     if (GET && path === '/v1/events') {
       // Long-poll: ?after=<seq>&wait=<seconds>&intent=<id>&attempt=<id>. Agents wait here instead of polling.
@@ -181,13 +181,18 @@ export async function startServer({ dataDir, url, port = 8788, host = '127.0.0.1
 const brief = (a) => ({ id: a.id, intent: a.intent, agent: a.agent, model: a.model, status: a.status, branch: a.branch, leaseExpiresAt: a.leaseExpiresAt, reason: a.reason ?? null });
 
 /** Tell the agent what to do next, in the response itself: no docs lookup needed. */
-function withHowTo(a, url) {
+function withHowTo(a, url, by = null) {
   if (!a || !a.branch) return a;
+  const approving = by?.kind === 'human' && a.agent === by.name && by.owner
+    ? [`you are an owner: ${NAME} approve ${a.id} approves it yourself (recorded as self-approved)`]
+    : by?.kind === 'human' && a.agent !== by.name
+      ? [`review the evidence, then ${NAME} approve ${a.id} or ${NAME} reject ${a.id}`]
+      : ['nothing: a person has to approve this (the evidence is attached). Wait for the event.'];
   const steps = {
-    working: [`git fetch origin ${a.branch} && git switch ${a.branch}`, 'commit your work, run the tests', `git push origin ${a.branch}`, `${NAME} submit ${a.id}`],
+    working: [`${NAME} switch ${a.id}   (or: git fetch origin ${a.branch} && git switch ${a.branch})`, 'commit your work, run the tests', `git push origin ${a.branch}`, `${NAME} submit ${a.id}`],
     conflict: [`git fetch origin ${a.branch}`, `git switch ${a.branch} && git pull --no-rebase origin ${a.branch}`, `git merge origin/<base>   (resolve: the base moved since you started)`, `git push origin ${a.branch} && ${NAME} submit ${a.id}`],
     failed: ['read "reason" and "evidence.checks[].output"', `fix it on ${a.branch}, push, then ${NAME} submit ${a.id}`],
-    'awaiting-approval': ['nothing: a person has to approve this (the evidence is attached). Wait for the event.'],
+    'awaiting-approval': approving,
     queued: ['nothing: wait for the next event'],
     verifying: ['nothing: the checks are running on the merge result'],
   }[a.status];

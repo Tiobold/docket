@@ -97,3 +97,42 @@ test('the CLI: tokens on the server side, login and the work loop on the client 
     assert.ok(!lines.pop().includes('hash'), 'token ls never prints hashes');
   } finally { process.env = env; await t.done(); }
 });
+
+test('the CLI switches to an attempt branch, and refuses to submit from the wrong branch or unpushed work', async () => {
+  const t = await setup();
+  const { setOwner } = await import('../src/auth.js');
+  setOwner(t.dataDir, 'ana', true);
+  const lines = [];
+  const out = (s) => lines.push(s);
+  const env = process.env;
+  const cwd = process.cwd();
+  process.env = { ...env, DOCKET_URL: t.server.url, DOCKET_TOKEN: t.tokens.ana, GIT_AUTHOR_NAME: 'a', GIT_AUTHOR_EMAIL: 'a@x', GIT_COMMITTER_NAME: 'a', GIT_COMMITTER_EMAIL: 'a@x' };
+  const { sh } = await import('./helpers.js');
+  const { writeFileSync } = await import('node:fs');
+  try {
+    const clone = join(t.root, 'mine');
+    sh(['clone', '-q', t.remote, clone], t.root);
+    process.chdir(clone);
+    const ana = t.as('ana');
+    const old = await ana.start((await ana.file({ title: 'Old one' })).id);
+    const i = await ana.file({ title: 'Touch secure' });
+    assert.equal(await main(['start', i.id, '--switch', '--json'], { out }), 0);
+    const a = JSON.parse(lines.pop());
+    assert.equal(sh(['rev-parse', '--abbrev-ref', 'HEAD'], clone), a.branch);
+    writeFileSync(join(clone, 'secure/keys.txt'), 'new\n');
+    sh(['commit', '-qam', 'change'], clone);
+    assert.equal(await main(['submit', a.id], { out, err: out }), 1);
+    assert.match(lines.pop(), /not pushed/);
+    sh(['push', '-q', 'origin', a.branch], clone);
+    assert.equal(await main(['switch', old.id], { out }), 0);
+    assert.equal(await main(['submit', a.id], { out, err: out }), 1);
+    assert.match(lines.pop(), new RegExp(`you are on ${old.branch}`));
+    assert.equal(await main(['switch', a.id], { out }), 0);
+    assert.equal(await main(['submit', a.id], { out }), 0);
+    await t.server.drain();
+    const s = await ana.attempt(a.id);
+    assert.equal(s.status, 'awaiting-approval');
+    assert.match(s.next[0], /you are an owner: docket approve/);
+    assert.match((await t.as('bot').attempt(a.id)).next[0], /a person has to approve/);
+  } finally { process.chdir(cwd); process.env = env; await t.done(); }
+});

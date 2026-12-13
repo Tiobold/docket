@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { Client, ClientError, saveConfig, loadConfig } from './client.js';
 import { addToken, listTokens, removeToken, setOwner } from './auth.js';
@@ -20,7 +21,8 @@ Agents and people (DOCKET_URL and DOCKET_TOKEN, or ${NAME} login):
   ${NAME} file "<title>" [--paths 'src/**,docs/**'] [--description ...] [--base main]
   ${NAME} ls [--status open|merged|...|all]
   ${NAME} show <id>                    an intent or an attempt
-  ${NAME} start <intent> [--model <name>]
+  ${NAME} start <intent> [--model <name>] [--switch]   --switch: also check out its branch here
+  ${NAME} switch <attempt>             check out an attempt's branch in this repository
   ${NAME} submit <attempt> [--notes ...] [--wait]
   ${NAME} wait <attempt> [--timeout <seconds>]
   ${NAME} abandon <id> [--reason ...]
@@ -56,7 +58,7 @@ function parse(argv) {
   }
   return { args, flags };
 }
-const BOOL = new Set(['json', 'agent', 'human', 'owner', 'off', 'wait', 'help']);
+const BOOL = new Set(['json', 'agent', 'human', 'owner', 'off', 'wait', 'help', 'switch', 'force']);
 const list = (s) => (typeof s === 'string' ? s.split(',').map((x) => x.trim()).filter(Boolean) : null);
 
 const when = (ms) => (ms ? new Date(ms).toISOString().replace('T', ' ').slice(0, 16) : '');
@@ -70,7 +72,7 @@ function printAttempt(a, out) {
     out(`  evidence: ${e.fileCount ?? e.files?.length ?? 0} files, ${e.lines} lines${e.checks ? `; ${e.checks.map((c) => `${c.name} ${c.code === 0 ? 'ok' : c.timedOut ? 'timed out' : `exit ${c.code}`}`).join(', ') || 'no checks'}` : ''}${e.verdict ? `; ${e.verdict}` : ''}`);
     for (const c of e.checks ?? []) if (c.output) out(c.output.split('\n').map((l) => `    | ${l}`).join('\n'));
   }
-  if (a.approval) out(`  approved by ${a.approval.by}`);
+  if (a.approval) out(`  approved by ${a.approval.by}${a.approval.self ? ' (self, owner)' : ''}`);
   if (a.mergeCommit) out(`  merged as ${a.mergeCommit.slice(0, 10)}`);
   if (a.next) { out('  next:'); for (const s of a.next) out(`    ${s}`); }
 }
@@ -81,6 +83,37 @@ function printIntent(i, out) {
   if (i.overlaps?.length) out(`  overlaps open intents: ${i.overlaps.join(', ')}`);
   if (i.description) out(i.description.split('\n').map((l) => `  ${l}`).join('\n'));
   for (const a of i.attempts ?? []) out(`  - attempt ${a.id} ${a.status}  ${a.agent}${a.model ? ` [${a.model}]` : ''}${a.reason ? `: ${a.reason}` : ''}`);
+}
+
+const gitHere = (args) => spawnSync('git', args, { encoding: 'utf8' });
+
+/** Fetch an attempt's branch and check it out in the repository we are in. */
+function checkout(a) {
+  if (gitHere(['rev-parse', '--git-dir']).status !== 0) throw new ClientError(0, `not in a git repository: cd into your clone, then ${NAME} switch ${a.id}`);
+  const f = gitHere(['fetch', '--quiet', 'origin', `+refs/heads/${a.branch}:refs/remotes/origin/${a.branch}`]);
+  if (f.status !== 0) throw new ClientError(0, `could not fetch ${a.branch}: ${f.stderr.trim()}`);
+  const s = gitHere(['switch', '--quiet', '-C', a.branch, '--track', `origin/${a.branch}`]);
+  if (s.status !== 0) throw new ClientError(0, `could not switch to ${a.branch}: ${s.stderr.trim()}`);
+}
+
+/**
+ * Catch the two easy mistakes before the server sees them: being on another attempt's branch, and committing without
+ * pushing. Only when we are inside a clone; --force skips it.
+ */
+function guardSubmit(a) {
+  const head = gitHere(['rev-parse', '--abbrev-ref', 'HEAD']);
+  if (head.status !== 0 || !a.branch) return;
+  const here = head.stdout.trim();
+  if (here.startsWith('docket/') && here !== a.branch) {
+    throw new ClientError(0, `you are on ${here}, but attempt ${a.id} is ${a.branch}. Run ${NAME} switch ${a.id}, redo the change there, push, then submit (or --force)`);
+  }
+  if (here === a.branch) {
+    const mine = gitHere(['rev-parse', 'HEAD']).stdout.trim();
+    const remote = gitHere(['ls-remote', 'origin', `refs/heads/${a.branch}`]).stdout.split('\t')[0].trim();
+    if (remote && mine !== remote && gitHere(['merge-base', '--is-ancestor', remote, mine]).status === 0) {
+      throw new ClientError(0, `you have commits on ${a.branch} that are not pushed: git push origin ${a.branch}, then submit`);
+    }
+  }
 }
 
 export async function main(argv, { out = (s) => process.stdout.write(s + '\n'), err = (s) => process.stderr.write(s + '\n') } = {}) {
@@ -167,9 +200,21 @@ export async function main(argv, { out = (s) => process.stdout.write(s + '\n'), 
         show(r, () => (isAttempt ? printAttempt(r, out) : printIntent(r, out)));
         return 0;
       }
-      case 'start': { const a = await c.start(need(rest[0], 'intent'), { model: flags.model }); show(a, () => printAttempt(a, out)); return 0; }
+      case 'start': {
+        const a = await c.start(need(rest[0], 'intent'), { model: flags.model });
+        if (flags.switch) checkout(a);
+        show(a, () => { printAttempt(a, out); if (flags.switch) out(`you are on ${a.branch} now`); });
+        return 0;
+      }
+      case 'switch': {
+        const a = await c.attempt(need(rest[0], 'attempt'));
+        checkout(a);
+        show(a, () => out(`on ${a.branch} (attempt ${a.id}, ${a.status})`));
+        return 0;
+      }
       case 'submit': {
         const id = need(rest[0], 'attempt');
+        if (!flags.force) guardSubmit(await c.attempt(id));
         let a = await c.submit(id, { notes: flags.notes });
         if (flags.wait) a = await c.waitFor(id, { timeoutSec: Number(flags.timeout ?? 900) });
         show(a, () => printAttempt(a, out));
