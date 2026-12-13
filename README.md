@@ -75,6 +75,27 @@ so give the box nothing else worth stealing.
 }
 ```
 
+### Your existing CI (GitHub Actions)
+
+Checks can also be the workflows you already have. Add:
+
+```json
+"ci": { "github": ["test", "lint"], "trigger": "pull_request", "timeoutSec": 1800 }
+```
+
+docket pushes the merge result to `docket/ci/<attempt>` and opens a pull request from it into the base, so workflows
+that run `on: pull_request` run unchanged. It waits for the named jobs (the names GitHub shows for the checks; `"*"`
+means all that report), then closes the pull request and deletes the branch. It never merges through that pull
+request: when the evidence is in, it pushes the merge as usual. Failures come back to the agent with links to the
+runs. Use `"trigger": "push"` for workflows that run on push (they must include `docket/ci/**` in their branches).
+
+Local `checks` still run first when there are any; GitHub CI alone counts as evidence. Because GitHub runs the
+workflow files of the commit it is given, a change to `.github/**` always needs a person when `ci` is set. Evidence
+is not gathered twice: an approval after a passing run merges without running CI again.
+
+The server's GitHub token then also needs **Pull requests: read and write**, **Checks: read** and **Commit
+statuses: read**. To let changes to `.github/workflows` merge at all, it needs **Workflows: read and write** too.
+
 The first rule that matches a file decides how that file may merge, and the strictest file decides for the change.
 `never` stops agents only; a person's attempt that touches those paths waits for another person's approval, or for
 the owner's own approval when an owner submitted it. Once you are more than one person, set `ownerSelfApproval` to

@@ -1,0 +1,145 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { spawnSync } from 'node:child_process';
+import { setup, POLICY } from './helpers.js';
+
+// A fake GitHub: pull requests and check runs. Like GitHub with pull_request workflows, it reports checks for a commit
+// only once a pull request has that commit as its head. A commit containing CI_FAIL fails the "test" job.
+const gh = { pulls: [], deny: false, noDraft: false, remote: null, polls: 0 };
+let server;
+before(async () => {
+  server = createServer(async (req, res) => {
+    let body = '';
+    for await (const c of req) body += c;
+    const json = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (gh.deny) return json(403, { message: 'Resource not accessible by personal access token' });
+    const u = new URL(req.url, 'http://x');
+    let m;
+    if (req.method === 'POST' && u.pathname === '/repos/o/r/pulls') {
+      const b = JSON.parse(body);
+      if (b.draft && gh.noDraft) return json(422, { message: 'Draft pull requests are not supported in this repository.' });
+      const sha = spawnSync('git', ['rev-parse', `refs/heads/${b.head}`], { cwd: gh.remote, encoding: 'utf8' }).stdout.trim();
+      const pr = { number: gh.pulls.length + 1, ...b, sha, state: 'open', seen: 0 };
+      gh.pulls.push(pr);
+      return json(201, { number: pr.number });
+    }
+    if (req.method === 'PATCH' && (m = u.pathname.match(/^\/repos\/o\/r\/pulls\/(\d+)$/))) {
+      gh.pulls[Number(m[1]) - 1].state = JSON.parse(body).state;
+      return json(200, {});
+    }
+    if ((m = u.pathname.match(/^\/repos\/o\/r\/commits\/([0-9a-f]+)\/check-runs$/))) {
+      gh.polls++;
+      const pr = gh.pulls.find((p) => p.sha === m[1]);
+      if (!pr) return json(200, { check_runs: [] });
+      pr.seen++;
+      const fails = spawnSync('git', ['cat-file', '-e', `${m[1]}:CI_FAIL`], { cwd: gh.remote }).status === 0;
+      const done = pr.seen > 1; // the first look finds it still running
+      return json(200, { check_runs: [
+        { name: 'test', status: done ? 'completed' : 'in_progress', conclusion: done ? (fails ? 'failure' : 'success') : null, started_at: '2026-01-01T00:00:00Z', html_url: `https://github.example/run/${pr.number}` },
+        { name: 'lint', status: 'completed', conclusion: 'success', started_at: '2026-01-01T00:00:00Z', html_url: 'https://github.example/lint' },
+      ] });
+    }
+    if ((m = u.pathname.match(/^\/repos\/o\/r\/commits\/([0-9a-f]+)\/status$/))) return json(200, { state: 'pending', statuses: [] });
+    return json(404, { message: 'not found' });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  process.env.DOCKET_GITHUB_API = `http://127.0.0.1:${server.address().port}`;
+  process.env.DOCKET_GITHUB_REPO = 'o/r';
+  process.env.DOCKET_CI_POLL_MS = '20';
+});
+after(() => { server.close(); delete process.env.DOCKET_GITHUB_API; delete process.env.DOCKET_GITHUB_REPO; });
+
+// .github/** is not "never" here, so the rule that workflow changes need a person is what decides.
+const CI = {
+  ...POLICY, checks: [], ci: { github: ['test', 'lint'], timeoutSec: 30 },
+  rules: [{ paths: ['docket.json'], merge: 'never' }, { paths: ['secure/**'], merge: 'human' }, { paths: ['**'], merge: 'auto' }],
+};
+async function ciSetup(extra = {}) {
+  Object.assign(gh, { pulls: [], deny: false, noDraft: false, polls: 0 }, extra);
+  const t = await setup({ policy: CI });
+  gh.remote = t.remote;
+  return t;
+}
+async function land(t, who, files, title = 'Change') {
+  const c = t.as(who);
+  const i = await c.file({ title });
+  const a = await c.start(i.id);
+  t.work(a, files);
+  await c.submit(a.id);
+  await t.server.drain();
+  return { c, i, a, s: await c.attempt(a.id) };
+}
+
+test('GitHub CI: a pull request triggers the workflows on the merge result; passing merges and cleans up', async () => {
+  const t = await ciSetup();
+  try {
+    const { s, a } = await land(t, 'bot', { 'src/app.txt': 'ci\n' }, 'Change with CI');
+    assert.equal(s.status, 'merged', s.reason);
+    assert.deepEqual(s.evidence.checks.map((c) => [c.name, c.code]), [['github:test', 0], ['github:lint', 0]]);
+    assert.equal(gh.pulls.length, 1);
+    const pr = gh.pulls[0];
+    assert.equal(pr.head, `docket/ci/${a.id}`);
+    assert.equal(pr.base, 'main');
+    assert.equal(pr.draft, true);
+    assert.equal(pr.state, 'closed', 'the CI pull request is closed afterwards');
+    assert.match(pr.title, /^\[docket ci\] Change with CI/);
+    assert.equal(t.remoteGit(['branch', '--list', 'docket/ci/*']), '', 'the CI branch is deleted');
+    assert.match(t.remoteGit(['log', '-1', '--format=%B', 'main']), /Docket-Evidence: github:test, github:lint passed on the merge result/);
+    assert.ok(gh.polls >= 2, 'it waited for the running job');
+  } finally { await t.done(); }
+});
+
+test('GitHub CI: a failing job hands the attempt back with the link to the run', async () => {
+  const t = await ciSetup();
+  try {
+    const { s } = await land(t, 'bot', { 'src/app.txt': 'x\n', CI_FAIL: '1\n' });
+    assert.equal(s.status, 'failed');
+    assert.match(s.reason, /check "github:test" exited 1/);
+    assert.match(s.evidence.checks.find((c) => c.name === 'github:test').output, /failure\nhttps:\/\/github\.example\/run\/1/);
+    assert.equal(gh.pulls[0].state, 'closed');
+  } finally { await t.done(); }
+});
+
+test('GitHub CI: changes to workflows need a person, and an approval does not run CI twice', async () => {
+  const t = await ciSetup();
+  try {
+    const { s, a } = await land(t, 'bot', { '.github/workflows/ci.yml': 'on: pull_request\n' });
+    assert.equal(s.status, 'awaiting-approval', s.reason);
+    assert.match(s.evidence.because[0], /CI runs on GitHub/);
+    await t.as('ana').approve(a.id);
+    await t.server.drain();
+    const done = await t.as('ana').attempt(a.id);
+    assert.equal(done.status, 'merged', done.reason);
+    assert.equal(gh.pulls.length, 1, 'the evidence from before the approval was reused');
+    assert.ok(done.evidence.reusedFrom);
+  } finally { await t.done(); }
+});
+
+test('GitHub CI: plans without draft pull requests get a normal one', async () => {
+  const t = await ciSetup({ noDraft: true });
+  try {
+    const { s } = await land(t, 'bot', { 'src/app.txt': 'nd\n' });
+    assert.equal(s.status, 'merged', s.reason);
+    assert.equal(gh.pulls[0].draft, false);
+  } finally { await t.done(); }
+});
+
+test('GitHub CI: a token without the permissions fails the attempt with what to add', async () => {
+  const t = await ciSetup({ deny: true });
+  try {
+    const { s } = await land(t, 'bot', { 'src/app.txt': 'no\n' });
+    assert.equal(s.status, 'failed');
+    assert.match(s.evidence.checks[0].output, /needs Pull requests read and write/);
+    assert.equal(t.remoteGit(['branch', '--list', 'docket/ci/*']), '');
+  } finally { await t.done(); }
+});
+
+test('policy: ci is validated', async () => {
+  const { parsePolicy, verdict } = await import('../src/policy.js');
+  assert.throws(() => parsePolicy('{"ci":{"github":[]}}'), /ci is/);
+  assert.throws(() => parsePolicy('{"ci":{"github":["t"],"trigger":"tag"}}'), /trigger/);
+  const p = parsePolicy('{"ci":{"github":"*"}}');
+  assert.deepEqual(p.ci, { github: '*', trigger: 'pull_request', timeoutSec: 1800 });
+  assert.equal(verdict(['src/a.js'], p).mode, 'auto', 'GitHub CI alone counts as evidence');
+});

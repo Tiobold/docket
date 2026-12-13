@@ -8,6 +8,7 @@ import { Store } from './store.js';
 import { OpLog } from './log.js';
 import { loadPolicy, verdict, PolicyError } from './policy.js';
 import { runChecks } from './checks.js';
+import { githubRepo, waitForGithub, openCiPull, closeCiPull } from './github.js';
 import { matchesAny } from './glob.js';
 
 // The model, in one paragraph. Work starts as an INTENT ("fix the login timeout", optionally scoped to paths). Agents
@@ -353,17 +354,30 @@ export class Engine {
     const trailers = [`${title(NAME)}-Intent: ${intent.id}`, `${title(NAME)}-Attempt: ${a.id}`, `${title(NAME)}-Agent: ${a.agent}${a.model ? ` (${a.model})` : ''}`];
     const draft = git(['commit-tree', treeSha, '-p', baseSha, ...(policy.mergeMethod === 'merge' ? ['-p', head] : []), '-m', `${intent.title}\n\n${trailers.join('\n')}`], { cwd: this.cwd, env: author });
 
-    const checked = await runChecks(draft, policy.checks, { cwd: this.cwd, env: { DOCKET_INTENT: intent.id, DOCKET_ATTEMPT: a.id, DOCKET_BASE: intent.base } });
+    // Evidence for exactly this merge (same base, same head, same tree) is not gathered twice: an approval after a
+    // passing run merges without running CI again.
+    const prior = a.evidence;
+    const reuse = prior?.passed && prior.baseSha === baseSha && prior.head === head && prior.mergeTree === treeSha;
+    let checked;
+    if (reuse) {
+      checked = { ok: true, results: prior.checks.map((c) => ({ ...c, output: '' })), reused: true };
+    } else {
+      checked = await runChecks(draft, policy.checks, { cwd: this.cwd, env: { DOCKET_INTENT: intent.id, DOCKET_ATTEMPT: a.id, DOCKET_BASE: intent.base } });
+      if (checked.ok && policy.ci) {
+        const ci = await this.#githubCi({ a, intent, draft, policy, head });
+        checked = { ok: ci.ok, results: [...checked.results, ...ci.results] };
+      }
+    }
     const now = this.attempt(a.id);
     if (!now || now.status !== 'verifying' || now.headSha !== head) return this.emit('discarded', { intent: a.intent, attempt: a.id, reason: 'the attempt changed while its checks ran' });
     a = now;
     const evidence = {
       at: this.now(), baseSha, head, mergeTree: treeSha, files: files.slice(0, 200), fileCount: files.length, lines,
       checks: checked.results.map(({ name, code, timedOut, ms, output }) => ({ name, code, timedOut, ms, ...(code === 0 ? {} : { output }) })),
-      passed: checked.ok, verdict: v.mode, because: v.because.slice(0, 20),
+      passed: checked.ok, verdict: v.mode, because: v.because.slice(0, 20), ...(checked.reused ? { reusedFrom: prior.at } : {}),
     };
     if (!checked.ok) {
-      const failed = checked.results.at(-1);
+      const failed = checked.results.find((r) => r.timedOut || r.code !== 0) ?? checked.results.at(-1);
       this.#set(a, 'failed', { evidence, reason: `check "${failed.name}" ${failed.timedOut ? 'timed out' : `exited ${failed.code}`}` });
       return this.emit('failed', { intent: a.intent, attempt: a.id, agent: a.agent, check: failed.name, reason: 'checks failed' });
     }
@@ -393,6 +407,35 @@ export class Engine {
     for (const other of this.attempts({ intentId: intent.id, status: ACTIVE })) this.#finish(other, 'superseded', { reason: `attempt ${a.id} merged first` });
     this.store.put(INTENT + intent.id, { ...intent, status: 'merged', closedAt: this.now(), mergedAttempt: a.id, mergeCommit: final, preBase: baseSha });
     return this.emit('merged', { intent: intent.id, attempt: a.id, agent: a.agent, base: intent.base, commit: final, approvedBy: a.approval?.by ?? null, selfApproved: !!a.approval?.self });
+  }
+
+  /**
+   * Run the repository's GitHub workflows on the merge result: push it to docket/ci/<attempt>, open a pull request from
+   * it (unless the trigger is push), wait for the required check runs, then clean up.
+   */
+  async #githubCi({ a, intent, draft, policy, head }) {
+    const repo = githubRepo(this.cwd, this.remote);
+    if (!repo) return { ok: false, results: [{ name: 'github', code: 1, timedOut: false, ms: 0, output: 'docket.json asks for GitHub CI, but the remote is not on github.com (set DOCKET_GITHUB_REPO=owner/name)' }] };
+    const branch = `${BRANCH_PREFIX}ci/${a.id}`;
+    const pushed = run(['push', '--quiet', '--force', this.remote, `${draft}:refs/heads/${branch}`], { cwd: this.cwd });
+    if (!pushed.ok) throw new Error(`could not push ${branch} for CI: ${pushed.err.split('\n').pop()}`);
+    let pull = null;
+    try {
+      if (policy.ci.trigger === 'pull_request') {
+        pull = await openCiPull({
+          repo, branch, base: intent.base, title: intent.title,
+          body: `docket is checking attempt ${a.id} of intent ${intent.id} (by ${a.agent}): this is the merge result onto ${intent.base}.\n\nThis pull request only runs CI. docket closes it when the checks finish; do not merge it.`,
+        });
+      }
+      const stillWanted = () => { const now = this.attempt(a.id); return now?.status === 'verifying' && now.headSha === head; };
+      return await waitForGithub({ repo, sha: draft, required: policy.ci.github, timeoutSec: policy.ci.timeoutSec, stillWanted });
+    } catch (e) {
+      // A missing permission or a GitHub error is the attempt's answer, not a reason to retry forever.
+      return { ok: false, results: [{ name: 'github', code: 1, timedOut: false, ms: 0, output: e.message }] };
+    } finally {
+      if (pull) await closeCiPull({ repo, number: pull.number });
+      run(['push', '--quiet', this.remote, '--delete', branch], { cwd: this.cwd });
+    }
   }
 
   /** Revert a merged intent: a revert commit on its base, pushed. Humans only. */

@@ -12,7 +12,9 @@ import { matchesAny } from './glob.js';
 //     { "paths": ["**"], "merge": "auto" }                             evidence alone
 //   ],
 //   "maxLines": 1000, "leaseHours": 4, "maxAttempts": 3, "mergeMethod": "squash",
-//   "ownerSelfApproval": true                         owners may approve their own work; turn off once you are a team
+//   "ownerSelfApproval": true,                        owners may approve their own work; turn off once you are a team
+//   "ci": { "github": ["test", "lint"], "trigger": "pull_request", "timeoutSec": 1800 }
+//                                                     also wait for these GitHub check runs on the merge result
 // }
 //
 // With no checks there is no evidence, so nothing merges without a human: "auto" needs at least one check.
@@ -37,6 +39,13 @@ export function parsePolicy(text) {
   for (const k of ['maxLines', 'leaseHours', 'maxAttempts']) if (!(Number(p[k]) > 0)) throw new PolicyError(`${k} must be a positive number`);
   if (!['squash', 'merge'].includes(p.mergeMethod)) throw new PolicyError('mergeMethod is squash or merge');
   if (typeof p.ownerSelfApproval !== 'boolean') throw new PolicyError('ownerSelfApproval is true or false');
+  if (p.ci !== undefined && p.ci !== null) {
+    const c = p.ci;
+    const ok = typeof c === 'object' && (c.github === '*' || (Array.isArray(c.github) && c.github.length && c.github.every((n) => typeof n === 'string' && n.trim())));
+    if (!ok) throw new PolicyError('ci is { "github": ["job name", ...] or "*", "trigger": "pull_request"|"push", "timeoutSec": 1800 }');
+    if (c.trigger !== undefined && !['pull_request', 'push'].includes(c.trigger)) throw new PolicyError('ci.trigger is pull_request or push');
+    p.ci = { github: c.github, trigger: c.trigger ?? 'pull_request', timeoutSec: Number(c.timeoutSec) > 0 ? Number(c.timeoutSec) : 1800 };
+  } else p.ci = null;
   return p;
 }
 
@@ -60,6 +69,9 @@ export function verdict(paths, policy) {
   }
   if (by.never.length) return { mode: 'never', because: by.never };
   if (by.human.length) return { mode: 'human', because: by.human };
-  if (!policy.checks.length) return { mode: 'human', because: [`no checks in ${POLICY_FILE}: no evidence, so a human decides`] };
+  if (!policy.checks.length && !policy.ci) return { mode: 'human', because: [`no checks in ${POLICY_FILE}: no evidence, so a human decides`] };
+  // GitHub runs the workflow files of the commit it is given, so a change to them could make CI pass by definition.
+  const workflows = policy.ci ? paths.filter((p) => p.startsWith('.github/')) : [];
+  if (workflows.length) return { mode: 'human', because: workflows.map((p) => `${p} (CI runs on GitHub, so changes to its workflows need a person)`) };
   return { mode: 'auto', because: [] };
 }
