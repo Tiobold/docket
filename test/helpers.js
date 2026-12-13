@@ -22,8 +22,9 @@ export function sh(args, cwd) {
 export const POLICY = {
   checks: [
     { name: 'tests', run: 'sh check.sh', timeoutSec: 30 },
-    // Fails if the server's secrets or its mirror are reachable from a check.
-    { name: 'sandbox', run: 'if env | grep -q SUPERSECRET; then echo leaked; exit 1; fi; test "$(git rev-list --count HEAD)" = 1 || { echo "saw the mirror history"; exit 1; }', timeoutSec: 30 },
+    // Fails if the server's secrets or its mirror are reachable from a check: the copy holds the base and the merge
+    // result, nothing more.
+    { name: 'sandbox', run: 'if env | grep -q SUPERSECRET; then echo leaked; exit 1; fi; test "$(git rev-list --all --count)" = 2 || { echo "saw the mirror history"; exit 1; }', timeoutSec: 30 },
   ],
   rules: [
     { paths: ['docket.json', '.github/**'], merge: 'never' },

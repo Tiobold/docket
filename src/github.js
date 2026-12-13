@@ -9,7 +9,8 @@ import { run } from './git.js';
 // The token is the server's DOCKET_GIT_TOKEN. A fine-grained token needs, besides Contents read and write:
 // Pull requests read and write (for the default trigger), Checks read-only and Commit statuses read-only.
 
-const PASS = new Set(['success', 'neutral', 'skipped']);
+const PASSING = new Set(['success', 'neutral', 'skipped']);
+const PASSING_RAN = new Set(['success', 'neutral']);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** owner/name of the GitHub repository behind a remote, or null. DOCKET_GITHUB_REPO overrides it. */
@@ -41,9 +42,13 @@ async function api(path, { method = 'GET', body } = {}) {
   return res.status === 204 ? null : res.json();
 }
 
-/** Open a pull request from `branch` into `base` so pull_request workflows run. Draft where the plan allows it. */
-export async function openCiPull({ repo, branch, base, title, body }) {
-  const ask = (draft) => api(`/repos/${repo}/pulls`, { method: 'POST', body: { title: `[docket ci] ${title}`.slice(0, 250), head: branch, base, body, draft } });
+/**
+ * Open a pull request from `branch` into `base` so pull_request workflows run. Draft where the plan allows it, unless
+ * `draft` is false: some workflows skip draft pull requests, and a skipped required check is no evidence.
+ */
+export async function openCiPull({ repo, branch, base, title, body, draft = true }) {
+  const ask = (asDraft) => api(`/repos/${repo}/pulls`, { method: 'POST', body: { title: `[docket ci] ${title}`.slice(0, 250), head: branch, base, body, draft: asDraft } });
+  if (!draft) return ask(false);
   try { return await ask(true); } catch (e) {
     if (e.status === 422 && /draft/i.test(e.message)) return ask(false); // drafts need a paid plan on private repositories
     throw e;
@@ -54,8 +59,12 @@ export async function closeCiPull({ repo, number }) {
   try { await api(`/repos/${repo}/pulls/${number}`, { method: 'PATCH', body: { state: 'closed' } }); } catch { /* best effort */ }
 }
 
-/** Everything GitHub knows about a commit's checks, newest run per name: [{ name, done, pass, conclusion, url }]. */
-async function report(repo, sha) {
+/**
+ * Everything GitHub knows about a commit's checks, newest run per name: [{ name, done, pass, conclusion, url }].
+ * With `skippedPasses` false, a check run that was skipped is done but not passed.
+ */
+async function report(repo, sha, { skippedPasses = true } = {}) {
+  const PASS = skippedPasses ? PASSING : PASSING_RAN;
   const [runs, status] = await Promise.all([
     api(`/repos/${repo}/commits/${sha}/check-runs?per_page=100`),
     api(`/repos/${repo}/commits/${sha}/status?per_page=100`),
@@ -76,14 +85,14 @@ async function report(repo, sha) {
  * (then at least one must appear, and docket waits settleSec for late starters). Resolves to
  * { ok, timedOut, results: [{ name, code, ms, output }] } in the same shape as local checks.
  */
-export async function waitForGithub({ repo, sha, required, timeoutSec = 1800, pollMs = Number(process.env.DOCKET_CI_POLL_MS ?? 10_000), settleSec = 30, stillWanted = () => true }) {
+export async function waitForGithub({ repo, sha, required, timeoutSec = 1800, pollMs = Number(process.env.DOCKET_CI_POLL_MS ?? 10_000), settleSec = 30, stillWanted = () => true, skipped = 'pass' }) {
   const started = Date.now();
   const deadline = started + timeoutSec * 1000;
   const all = required === '*';
   let seen = [];
   for (;;) {
     if (!stillWanted()) return { ok: false, timedOut: false, cancelled: true, results: [] };
-    seen = await report(repo, sha);
+    seen = await report(repo, sha, { skippedPasses: all || skipped === 'pass' });
     const relevant = all ? seen : required.map((n) => seen.find((s) => s.name === n) ?? { name: n, done: false, pass: false, conclusion: 'not started', url: null });
     const failed = relevant.filter((s) => s.done && !s.pass);
     const settled = all ? Date.now() - started >= settleSec * 1000 && relevant.length > 0 : true;
@@ -105,7 +114,7 @@ function toResult(s, started, timedOut = false) {
     code: s.pass ? 0 : pending ? null : 1,
     timedOut: timedOut && pending,
     ms: Date.now() - started,
-    output: s.pass ? '' : `${s.name}: ${pending ? (timedOut ? `still ${s.conclusion} when docket stopped waiting` : s.conclusion) : s.conclusion}${s.url ? `\n${s.url}` : ''}`,
+    output: s.pass ? '' : `${s.name}: ${pending ? (timedOut ? `still ${s.conclusion} when docket stopped waiting` : s.conclusion) : s.conclusion === 'skipped' ? 'skipped, so it did not run (docket.json has "ci": { "skipped": "fail" }: a check that did not run is no evidence)' : s.conclusion}${s.url ? `\n${s.url}` : ''}`,
   };
 }
 

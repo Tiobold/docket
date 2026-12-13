@@ -13,8 +13,11 @@ import { matchesAny } from './glob.js';
 //   ],
 //   "maxLines": 1000, "leaseHours": 4, "maxAttempts": 3, "mergeMethod": "squash",
 //   "ownerSelfApproval": true,                        owners may approve their own work; turn off once you are a team
-//   "ci": { "github": ["test", "lint"], "trigger": "pull_request", "timeoutSec": 1800 }
-//                                                     also wait for these GitHub check runs on the merge result
+//   "ci": { "github": ["test", "lint"], "trigger": "pull_request", "timeoutSec": 1800, "draft": true, "skipped": "pass" }
+//                                                     also wait for these GitHub check runs on the merge result;
+//                                                     draft: open the CI pull request as a draft (false: ready for
+//                                                     review, for workflows that skip drafts); skipped: whether a
+//                                                     named check that reports "skipped" counts as passed
 //   "land": "docket"                                  or "github-merge-queue": a pull request through GitHub's queue
 // }
 //
@@ -44,9 +47,14 @@ export function parsePolicy(text) {
   if (p.ci !== undefined && p.ci !== null) {
     const c = p.ci;
     const ok = typeof c === 'object' && (c.github === '*' || (Array.isArray(c.github) && c.github.length && c.github.every((n) => typeof n === 'string' && n.trim())));
-    if (!ok) throw new PolicyError('ci is { "github": ["job name", ...] or "*", "trigger": "pull_request"|"push", "timeoutSec": 1800 }');
+    if (!ok) throw new PolicyError('ci is { "github": ["job name", ...] or "*", "trigger": "pull_request"|"push", "timeoutSec": 1800, "draft": true|false, "skipped": "pass"|"fail" }');
     if (c.trigger !== undefined && !['pull_request', 'push'].includes(c.trigger)) throw new PolicyError('ci.trigger is pull_request or push');
-    p.ci = { github: c.github, trigger: c.trigger ?? 'pull_request', timeoutSec: Number(c.timeoutSec) > 0 ? Number(c.timeoutSec) : 1800 };
+    if (c.draft !== undefined && typeof c.draft !== 'boolean') throw new PolicyError('ci.draft is true or false');
+    if (c.skipped !== undefined && !['pass', 'fail'].includes(c.skipped)) throw new PolicyError('ci.skipped is pass or fail');
+    p.ci = {
+      github: c.github, trigger: c.trigger ?? 'pull_request', timeoutSec: Number(c.timeoutSec) > 0 ? Number(c.timeoutSec) : 1800,
+      draft: c.draft ?? true, skipped: c.skipped ?? 'pass',
+    };
   } else p.ci = null;
   return p;
 }

@@ -307,6 +307,29 @@ test('waitFor returns when the attempt leaves the queue', async () => {
   } finally { await t.done(); }
 });
 
+test('checks see the change against the base: origin/<base>, DOCKET_BASE_SHA and deletions', async () => {
+  const { POLICY } = await import('./helpers.js');
+  const delta = [
+    'test "$(git rev-parse --abbrev-ref HEAD)" = docket/check || { echo "not on docket/check"; exit 1; }',
+    'test "$DOCKET_BASE_SHA" = "$(git rev-parse HEAD^)" || { echo "DOCKET_BASE_SHA is not the parent"; exit 1; }',
+    'test "$(git rev-parse origin/main)" = "$DOCKET_BASE_SHA" || { echo "origin/main is not the base"; exit 1; }',
+    'test "$(git diff --name-status origin/main...HEAD | tr "\\t\\n" ": ")" = "D:docs/readme.txt M:src/app.txt " || { git diff --name-status origin/main...HEAD; exit 1; }',
+    'test ! -e docs/readme.txt || { echo "a deleted file is still in the copy"; exit 1; }',
+    'test "$(cat src/app.txt)" = changed || { echo "the merge result is not checked out"; exit 1; }',
+  ].join(' && ');
+  const t = await setup({ policy: { ...POLICY, checks: [{ name: 'delta', run: delta, timeoutSec: 30 }] } });
+  try {
+    const bot = t.as('bot');
+    const i = await bot.file({ title: 'Edit one file, delete another' });
+    const a = await bot.start(i.id);
+    t.work(a, { 'src/app.txt': 'changed\n', 'docs/readme.txt': null });
+    await bot.submit(a.id);
+    await t.server.drain();
+    const s = await bot.attempt(a.id);
+    assert.equal(s.status, 'merged', `${s.reason}\n${s.evidence?.checks?.[0]?.output ?? ''}`);
+  } finally { await t.done(); }
+});
+
 test('a check that leaves a process running still finishes when its shell exits', async () => {
   const { POLICY } = await import('./helpers.js');
   const t = await setup({ policy: { ...POLICY, checks: [{ name: 'straggler', run: 'sleep 300 & echo started', timeoutSec: 60 }] } });

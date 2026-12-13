@@ -6,7 +6,7 @@ import { setup, POLICY } from './helpers.js';
 
 // A fake GitHub: pull requests and check runs. Like GitHub with pull_request workflows, it reports checks for a commit
 // only once a pull request has that commit as its head. A commit containing CI_FAIL fails the "test" job.
-const gh = { pulls: [], deny: false, noDraft: false, remote: null, polls: 0 };
+const gh = { pulls: [], deny: false, noDraft: false, skipTest: false, remote: null, polls: 0 };
 let server;
 before(async () => {
   server = createServer(async (req, res) => {
@@ -35,8 +35,10 @@ before(async () => {
       pr.seen++;
       const fails = spawnSync('git', ['cat-file', '-e', `${m[1]}:CI_FAIL`], { cwd: gh.remote }).status === 0;
       const done = pr.seen > 1; // the first look finds it still running
+      // Like a workflow whose job is skipped for draft pull requests (if: draft == false).
+      const skips = gh.skipTest || (gh.skipDraft && pr.draft);
       return json(200, { check_runs: [
-        { name: 'test', status: done ? 'completed' : 'in_progress', conclusion: done ? (fails ? 'failure' : 'success') : null, started_at: '2026-01-01T00:00:00Z', html_url: `https://github.example/run/${pr.number}` },
+        { name: 'test', status: done ? 'completed' : 'in_progress', conclusion: done ? (skips ? 'skipped' : fails ? 'failure' : 'success') : null, started_at: '2026-01-01T00:00:00Z', html_url: `https://github.example/run/${pr.number}` },
         { name: 'lint', status: 'completed', conclusion: 'success', started_at: '2026-01-01T00:00:00Z', html_url: 'https://github.example/lint' },
       ] });
     }
@@ -56,8 +58,8 @@ const CI = {
   rules: [{ paths: ['docket.json'], merge: 'never' }, { paths: ['secure/**'], merge: 'human' }, { paths: ['**'], merge: 'auto' }],
 };
 async function ciSetup(extra = {}) {
-  Object.assign(gh, { pulls: [], deny: false, noDraft: false, polls: 0 }, extra);
-  const t = await setup({ policy: CI });
+  Object.assign(gh, { pulls: [], deny: false, noDraft: false, skipTest: false, skipDraft: false, polls: 0 }, extra);
+  const t = await setup({ policy: { ...CI, ci: { ...CI.ci, ...(extra.ci ?? {}) } } });
   gh.remote = t.remote;
   return t;
 }
@@ -125,6 +127,35 @@ test('GitHub CI: plans without draft pull requests get a normal one', async () =
   } finally { await t.done(); }
 });
 
+test('GitHub CI: "draft": false opens a pull request that is ready for review', async () => {
+  const t = await ciSetup({ skipDraft: true, ci: { draft: false } });
+  try {
+    const { s } = await land(t, 'bot', { 'src/app.txt': 'ready\n' });
+    assert.equal(s.status, 'merged', s.reason);
+    assert.equal(gh.pulls[0].draft, false);
+    assert.equal(s.evidence.checks.find((c) => c.name === 'github:test').code, 0);
+  } finally { await t.done(); }
+});
+
+test('GitHub CI: a required check skipped on a draft counts as passed by default, like branch protection', async () => {
+  const t = await ciSetup({ skipDraft: true });
+  try {
+    const { s } = await land(t, 'bot', { 'src/app.txt': 'skipped\n' });
+    assert.equal(s.status, 'merged', s.reason);
+    assert.equal(gh.pulls[0].draft, true);
+  } finally { await t.done(); }
+});
+
+test('GitHub CI: with "skipped": "fail" a required check that did not run is no evidence', async () => {
+  const t = await ciSetup({ skipDraft: true, ci: { skipped: 'fail' } });
+  try {
+    const { s } = await land(t, 'bot', { 'src/app.txt': 'skipped\n' });
+    assert.equal(s.status, 'failed');
+    assert.match(s.reason, /check "github:test" exited 1/);
+    assert.match(s.evidence.checks.find((c) => c.name === 'github:test').output, /skipped, so it did not run/);
+  } finally { await t.done(); }
+});
+
 test('GitHub CI: a token without the permissions fails the attempt with what to add', async () => {
   const t = await ciSetup({ deny: true });
   try {
@@ -140,6 +171,9 @@ test('policy: ci is validated', async () => {
   assert.throws(() => parsePolicy('{"ci":{"github":[]}}'), /ci is/);
   assert.throws(() => parsePolicy('{"ci":{"github":["t"],"trigger":"tag"}}'), /trigger/);
   const p = parsePolicy('{"ci":{"github":"*"}}');
-  assert.deepEqual(p.ci, { github: '*', trigger: 'pull_request', timeoutSec: 1800 });
+  assert.deepEqual(p.ci, { github: '*', trigger: 'pull_request', timeoutSec: 1800, draft: true, skipped: 'pass' });
+  assert.throws(() => parsePolicy('{"ci":{"github":["t"],"draft":"no"}}'), /ci.draft/);
+  assert.throws(() => parsePolicy('{"ci":{"github":["t"],"skipped":"ignore"}}'), /ci.skipped/);
+  assert.deepEqual(parsePolicy('{"ci":{"github":["t"],"draft":false,"skipped":"fail"}}').ci, { github: ['t'], trigger: 'pull_request', timeoutSec: 1800, draft: false, skipped: 'fail' });
   assert.equal(verdict(['src/a.js'], p).mode, 'auto', 'GitHub CI alone counts as evidence');
 });
