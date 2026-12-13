@@ -59,7 +59,10 @@ on a small VPS with Docker and automatic HTTPS.
 
 Checks run the change's own code, so docket treats them as hostile. They run on a plain copy of the merge result
 (not a worktree of the server's mirror), with a minimal environment that never includes the server's own (so never
-`DOCKET_GIT_TOKEN`). In the Docker image they run as an unprivileged user who cannot read the data directory or the
+`DOCKET_GIT_TOKEN`). The copy is a git repository with two commits: the base, then the merge result on top of it, on
+the branch `docket/check`. The base is also at `origin/<base branch>` and in `DOCKET_BASE_SHA`, so a check can work on
+the change alone (`git diff --name-only "$DOCKET_BASE_SHA" HEAD`), which is what large repositories need, without
+seeing any other history. In the Docker image they run as an unprivileged user who cannot read the data directory or the
 server's process. Anything a check leaves running is killed when it exits. They still have the network and the CPU,
 so give the box nothing else worth stealing.
 
@@ -88,7 +91,7 @@ so give the box nothing else worth stealing.
 Checks can also be the workflows you already have. Add:
 
 ```json
-"ci": { "github": ["test", "lint"], "trigger": "pull_request", "timeoutSec": 1800 }
+"ci": { "github": ["test", "lint"], "trigger": "pull_request", "timeoutSec": 1800, "draft": true, "skipped": "pass" }
 ```
 
 docket pushes the merge result to `docket/ci/<attempt>` and opens a pull request from it into the base, so workflows
@@ -96,6 +99,12 @@ that run `on: pull_request` run unchanged. It waits for the named jobs (the name
 means all that report), then closes the pull request and deletes the branch. It never merges through that pull
 request: when the evidence is in, it pushes the merge as usual. Failures come back to the agent with links to the
 runs. Use `"trigger": "push"` for workflows that run on push (they must include `docket/ci/**` in their branches).
+
+The pull request is a draft where the plan allows it. Workflows that skip drafts (`if: github.event.pull_request.draft
+== false`) then report their jobs as skipped, and like branch protection docket counts a skipped check as passed: set
+`"draft": false` to open it ready for review, so those jobs run. `"skipped": "fail"` makes a named check that reports
+skipped fail the attempt instead, for repositories where a required check must always run; under `"*"` skipped checks
+are never required.
 
 Local `checks` still run first when there are any; GitHub CI alone counts as evidence. Because GitHub runs the
 workflow files of the commit it is given, a change to `.github/**` always needs a person when `ci` is set. Evidence

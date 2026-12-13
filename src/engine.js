@@ -377,7 +377,7 @@ export class Engine {
     if (reuse) {
       checked = { ok: true, results: prior.checks.map((c) => ({ ...c, output: '' })), reused: true };
     } else {
-      checked = await runChecks(draft, policy.checks, { cwd: this.cwd, env: { DOCKET_INTENT: intent.id, DOCKET_ATTEMPT: a.id, DOCKET_BASE: intent.base } });
+      checked = await runChecks(draft, policy.checks, { cwd: this.cwd, base: baseSha, baseName: intent.base, env: { DOCKET_INTENT: intent.id, DOCKET_ATTEMPT: a.id, DOCKET_BASE: intent.base } });
       if (checked.ok && policy.ci) {
         const ci = await this.#githubCi({ a, intent, draft, policy, head });
         checked = { ok: ci.ok, results: [...checked.results, ...ci.results] };
@@ -440,12 +440,12 @@ export class Engine {
     try {
       if (policy.ci.trigger === 'pull_request') {
         pull = await openCiPull({
-          repo, branch, base: intent.base, title: intent.title,
+          repo, branch, base: intent.base, title: intent.title, draft: policy.ci.draft,
           body: `docket is checking attempt ${a.id} of intent ${intent.id} (by ${a.agent}): this is the merge result onto ${intent.base}.\n\nThis pull request only runs CI. docket closes it when the checks finish; do not merge it.`,
         });
       }
       const stillWanted = () => { const now = this.attempt(a.id); return now?.status === 'verifying' && now.headSha === head; };
-      return await waitForGithub({ repo, sha: draft, required: policy.ci.github, timeoutSec: policy.ci.timeoutSec, stillWanted });
+      return await waitForGithub({ repo, sha: draft, required: policy.ci.github, timeoutSec: policy.ci.timeoutSec, stillWanted, skipped: policy.ci.skipped });
     } catch (e) {
       // A missing permission or a GitHub error is the attempt's answer, not a reason to retry forever.
       return { ok: false, results: [{ name: 'github', code: 1, timedOut: false, ms: 0, output: e.message }] };
