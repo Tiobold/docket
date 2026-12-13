@@ -102,7 +102,7 @@ Each token is printed once. Only its hash is kept.
 On your laptop:
 
 ```sh
-git clone https://github.com/Tiobold/docket.git && cd docket && npm install -g .
+npm install -g @consultingcloud/docket
 docket login https://docket.example.com dk_...
 docket whoami
 ```

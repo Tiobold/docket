@@ -42,6 +42,14 @@ Docket-Evidence: tests, lint passed on the merge result
 Docket-Approved-By: ana
 ```
 
+## Install
+
+```sh
+npm install -g @consultingcloud/docket
+```
+
+Node 20+ and git 2.38+. No dependencies.
+
 ## How it runs
 
 One `docket serve` per repository, on any machine that can push to it. It keeps a bare mirror, runs the queue, and
@@ -130,13 +138,15 @@ Every command takes `--json`.
 {
   "mcpServers": {
     "docket": {
-      "command": "docket",
-      "args": ["mcp"],
+      "command": "npx",
+      "args": ["-y", "@consultingcloud/docket", "mcp"],
       "env": { "DOCKET_URL": "https://docket.example.com", "DOCKET_TOKEN": "dk_..." }
     }
   }
 }
 ```
+
+With Claude Code: `claude mcp add docket -e DOCKET_URL=... -e DOCKET_TOKEN=dk_... -- npx -y @consultingcloud/docket mcp`.
 
 Tools: `docket_whoami`, `docket_list_intents`, `docket_file_intent`, `docket_show`, `docket_start_attempt`,
 `docket_submit` (waits for the verdict), `docket_wait`, `docket_abandon`, `docket_queue`. The server's instructions
