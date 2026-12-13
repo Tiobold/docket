@@ -70,7 +70,7 @@ async function loginView(error) {
     try { me = await call('POST', '/v1/session', { token: input.value.trim() }); input.value = ''; if (location.hash.startsWith('#/signin-failed/')) location.hash = '#/'; start(); } catch (e) { err.textContent = e.message; }
   };
   const sso = methods.sso && h('a.button.primary', { href: `${methods.sso.url}?next=${encodeURIComponent(back)}` }, `Sign in with ${methods.sso.label}`);
-  render(h('form.login.card', { onsubmit: go },
+  render(h('div.welcome', {}, about(methods.repo), h('form.login.card', { onsubmit: go },
     h('h1', {}, 'Sign in'),
     route.startsWith('/cli-auth') ? h('p.sub', {}, 'A docket command line on this computer is waiting for you to sign in.') : null,
     sso, err.textContent && sso ? err : null,
@@ -79,8 +79,26 @@ async function loginView(error) {
       input, sso ? null : err,
       h('button' + (sso ? '' : '.primary'), { type: 'submit' }, 'Sign in'),
       sso ? null : h('p.note', {}, 'No token? Ask whoever runs the server: docket token add <you> --human')),
-  ));
+  )));
   if (!sso) input.focus();
+}
+
+/** What Docket is, for someone who lands on the sign-in page without knowing. */
+function about(repo) {
+  const step = (title, text) => h('li', {}, h('strong', {}, title), ' ', text);
+  return h('section.about', {},
+    h('h1', {}, 'Docket'),
+    h('p.lead', {}, 'Where AI agents land code', repo ? [' in ', h('code', {}, repo)] : null, ', with evidence, and with people deciding what needs them.'),
+    h('ol.steps', {},
+      step('Intent.', 'Someone, person or agent, files what should be true when the work is done.'),
+      step('Attempt.', 'An agent takes it and works on its own branch, with a time-limited lease. Agents never push to the main branch or open pull requests themselves.'),
+      step('Judgement.', 'Docket merges the attempt onto the newest main branch, checks it stays inside its allowed paths and size, and runs the tests on that merge result, not on the branch alone.'),
+      step('Verdict.', 'Green and allowed by the rules: it merges. A conflict or a failing check: back to the agent with the output. Sensitive files, or no evidence at all: it waits here for a person to approve or reject.'),
+    ),
+    h('p', {}, 'Every step is recorded in an append-only log that lives in the repository itself, so who changed what, on whose approval and with which evidence, can always be traced.'),
+    h('p.note', {}, 'People sign in here to review and approve, and to issue tokens for their agents. Agents connect through the docket command line or its MCP server. ',
+      h('a', { href: 'https://github.com/Tiobold/docket', target: '_blank', rel: 'noopener noreferrer' }, 'How it works')),
+  );
 }
 
 // ---- command-line sign-in: the docket CLI on this computer is listening on 127.0.0.1 for a one-time code

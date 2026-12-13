@@ -60,12 +60,18 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 button.link { border: 0; background: none; padding: 0; color: var(--accent); font-weight: 400; }
 .note { color: var(--muted); font-size: 13px; }
 .error { color: var(--bad); margin: 8px 0; }
-.login { max-width: 420px; margin: 60px auto; }
+.welcome { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(280px, 1fr); gap: 32px; align-items: start; margin-top: 40px; }
+@media (max-width: 760px) { .welcome { grid-template-columns: 1fr; gap: 8px; margin-top: 12px; } .welcome .login { order: -1; margin-bottom: 16px; } }
+.about h1 { font-size: 28px; margin: 0 0 6px; }
+.about .lead { font-size: 17px; margin: 0 0 16px; }
+.about .steps { padding-left: 20px; margin: 0 0 14px; }
+.about .steps li { margin-bottom: 10px; }
+.login { max-width: 420px; margin: 0; }
 .login input { width: 100%; font: 14px var(--mono); padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); margin: 10px 0; }
 .log .card { padding: 8px 14px; }
 .when { color: var(--muted); font-size: 12px; font-family: var(--mono); white-space: nowrap; }
 a.button { display: inline-block; padding: 8px 14px; border-radius: 8px; font-weight: 600; background: var(--panel); color: var(--ink); border: 1px solid var(--line); text-decoration: none; color: inherit; }
-a.button.primary { background: var(--accent); border-color: var(--accent); color: #fff; display: block; text-align: center; margin: 12px 0; }
+a.button.primary { background: var(--accent); border-color: var(--accent); color: var(--panel); display: block; text-align: center; margin: 12px 0; }
 details { margin-top: 12px; }
 details summary { cursor: pointer; color: var(--muted); }
 form.card label { display: block; margin: 8px 0; }
@@ -74,3 +80,5 @@ pre.secret { user-select: all; white-space: pre-wrap; word-break: break-all; pad
 table.tokens { width: 100%; border-collapse: collapse; margin-top: 16px; }
 table.tokens th, table.tokens td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); font-size: 14px; }
 button.small { padding: 3px 8px; font-size: 13px; }
+input, textarea { background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font: inherit; }
+[hidden] { display: none !important; }

@@ -206,7 +206,7 @@ export async function startServer({
       engine.emit('token-issued', { by: g.issuedBy, name: t.name, kind: t.kind, token: t.id, expiresAt: t.expiresAt, paths: t.paths, label: t.label });
       return send(res, 201, { token: t.token, name: t.name, kind: t.kind, owner: t.owner, expiresAt: t.expiresAt, repo: label });
     }
-    if (path === '/v1/auth-methods' && req.method === 'GET') return send(res, 200, { token: true, sso: sso ? { label: oidc.label, url: '/auth/login' } : null });
+    if (path === '/v1/auth-methods' && req.method === 'GET') return send(res, 200, { token: true, sso: sso ? { label: oidc.label, url: '/auth/login' } : null, repo: label });
     const { by, cookie } = who(req);
     if (!by) throw new DocketError(401, `send Authorization: Bearer <token> (${NAME} token add <name> on the server)`);
     // A cookie travels with any request the browser makes, so changes made with one must come from this page.
