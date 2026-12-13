@@ -113,6 +113,7 @@ test('a failing check goes back to the agent with its output; a fix merges', asy
     await t.server.drain();
     s = await bot.attempt(a.id);
     assert.equal(s.status, 'merged', s.reason);
+    assert.equal(s.reason, null, 'the old failure is not carried onto the merge');
   } finally { await t.done(); }
 });
 

@@ -172,7 +172,7 @@ export class Engine {
     if (!head) throw conflict(`${a.branch} is not on the remote: push it first`);
     if (head === a.baseSha) throw conflict(`${a.branch} has no commits yet: push your work first`);
     const keepApproval = a.approval?.headSha === head ? a.approval : null; // new code voids an approval
-    const next = this.#set(a, 'queued', { headSha: head, notes: String(notes).slice(0, 5000), submittedAt: this.now(), approval: keepApproval, conflict: null });
+    const next = this.#set(a, 'queued', { headSha: head, notes: String(notes).slice(0, 5000), submittedAt: this.now(), approval: keepApproval, conflict: null, reason: null });
     this.emit('submitted', { intent: a.intent, attempt: a.id, agent: a.agent, head });
     return next;
   }
