@@ -85,7 +85,7 @@ async function report(repo, sha, { skippedPasses = true } = {}) {
  * (then at least one must appear, and docket waits settleSec for late starters). Resolves to
  * { ok, timedOut, results: [{ name, code, ms, output }] } in the same shape as local checks.
  */
-export async function waitForGithub({ repo, sha, required, timeoutSec = 1800, pollMs = Number(process.env.DOCKET_CI_POLL_MS ?? 10_000), settleSec = 30, stillWanted = () => true, skipped = 'pass' }) {
+export async function waitForGithub({ repo, sha, required, timeoutSec = 1800, pollMs = Number(process.env.DOCKET_CI_POLL_MS ?? 10_000), settleSec = 30, stillWanted = () => true, skipped = 'pass', draftPull = false }) {
   const started = Date.now();
   const deadline = started + timeoutSec * 1000;
   const all = required === '*';
@@ -97,7 +97,10 @@ export async function waitForGithub({ repo, sha, required, timeoutSec = 1800, po
     const failed = relevant.filter((s) => s.done && !s.pass);
     const settled = all ? Date.now() - started >= settleSec * 1000 && relevant.length > 0 : true;
     if (failed.length || (settled && relevant.length && relevant.every((s) => s.done))) {
-      return { ok: !failed.length, timedOut: false, results: relevant.map((s) => toResult(s, started)) };
+      // A named check that passed by being skipped is allowed ("skipped": "pass"), but it is no evidence: say so where
+      // people read the evidence, and on a draft pull request name the likely cause.
+      const note = (s) => (!all && s.pass && s.conclusion === 'skipped' ? `${s.name}: skipped, so it did not run, and counted as passed ("ci": { "skipped": "pass" }).${draftPull ? ' The CI pull request was a draft: if this workflow skips drafts, set "ci": { "draft": false } so it runs, and "skipped": "fail" so a check that did not run is never evidence.' : ' Set "ci": { "skipped": "fail" } if this check must always run.'}${s.url ? `\n${s.url}` : ''}` : null);
+      return { ok: !failed.length, timedOut: false, results: relevant.map((s) => ({ ...toResult(s, started), ...(note(s) ? { output: note(s), skipped: true } : {}) })) };
     }
     if (Date.now() >= deadline) {
       const results = (relevant.length ? relevant : [{ name: 'github', done: false, conclusion: 'nothing reported' }]).map((s) => toResult(s, started, true));

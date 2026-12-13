@@ -22,7 +22,7 @@ before(async () => {
       const sha = spawnSync('git', ['rev-parse', `refs/heads/${b.head}`], { cwd: gh.remote, encoding: 'utf8' }).stdout.trim();
       const pr = { number: gh.pulls.length + 1, ...b, sha, state: 'open', seen: 0 };
       gh.pulls.push(pr);
-      return json(201, { number: pr.number });
+      return json(201, { number: pr.number, draft: !!pr.draft });
     }
     if (req.method === 'PATCH' && (m = u.pathname.match(/^\/repos\/o\/r\/pulls\/(\d+)$/))) {
       gh.pulls[Number(m[1]) - 1].state = JSON.parse(body).state;
@@ -143,6 +143,12 @@ test('GitHub CI: a required check skipped on a draft counts as passed by default
     const { s } = await land(t, 'bot', { 'src/app.txt': 'skipped\n' });
     assert.equal(s.status, 'merged', s.reason);
     assert.equal(gh.pulls[0].draft, true);
+    // Allowed, but not silent: the evidence says it did not run and points at the draft.
+    const test = s.evidence.checks.find((c) => c.name === 'github:test');
+    assert.equal(test.code, 0);
+    assert.match(test.output, /skipped, so it did not run, and counted as passed/);
+    assert.match(test.output, /"draft": false/);
+    assert.ok(!s.evidence.checks.find((c) => c.name === 'github:lint').output, 'checks that ran say nothing');
   } finally { await t.done(); }
 });
 

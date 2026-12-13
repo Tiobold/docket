@@ -42,7 +42,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: 
 .check { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; border-top: 1px solid var(--line); }
 .check:first-child { border-top: 0; }
 .check .name { font-family: var(--mono); font-size: 13px; }
-.ok { color: var(--ok); } .bad { color: var(--bad); }
+.ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); font-weight: 700; }
 pre { font-family: var(--mono); font-size: 12.5px; line-height: 1.45; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow-x: auto; margin: 8px 0 0; white-space: pre; }
 .diff { padding: 0; }
 .diff span { display: block; padding: 0 12px; }

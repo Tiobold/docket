@@ -234,7 +234,7 @@ async function attemptView(id) {
   const e = a.evidence;
   const checks = e?.checks?.length
     ? h('div.card', {}, e.checks.map((c) => h('div', {},
-      h('div.check', {}, h('span', { class: c.code === 0 ? 'ok' : 'bad' }, c.code === 0 ? '✓' : c.timedOut ? '⏱' : '✗'), h('span.name', {}, c.name),
+      h('div.check', {}, c.skipped ? h('span.warn', { title: 'skipped: it did not run' }, '–') : h('span', { class: c.code === 0 ? 'ok' : 'bad' }, c.code === 0 ? '✓' : c.timedOut ? '⏱' : '✗'), h('span.name', {}, c.name), c.skipped ? h('span.meta', {}, 'skipped, did not run') : null,
         h('span.meta', {}, c.ms ? `${(c.ms / 1000).toFixed(1)} s` : '')),
       c.output ? h('pre', {}, linkify(c.output)) : null)))
     : h('p.empty', {}, e ? 'No checks are configured: a person decides.' : 'Not checked yet.');

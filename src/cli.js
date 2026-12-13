@@ -76,7 +76,7 @@ function printAttempt(a, out) {
   if (a.conflict) out(`  conflicts with ${a.conflict.baseSha.slice(0, 10)} in: ${a.conflict.files.join(', ') || '(see git)'}`);
   if (a.evidence) {
     const e = a.evidence;
-    out(`  evidence: ${e.fileCount ?? e.files?.length ?? 0} files, ${e.lines} lines${e.checks ? `; ${e.checks.map((c) => `${c.name} ${c.code === 0 ? 'ok' : c.timedOut ? 'timed out' : `exit ${c.code}`}`).join(', ') || 'no checks'}` : ''}${e.verdict ? `; ${e.verdict}` : ''}`);
+    out(`  evidence: ${e.fileCount ?? e.files?.length ?? 0} files, ${e.lines} lines${e.checks ? `; ${e.checks.map((c) => `${c.name} ${c.skipped ? 'skipped (did not run)' : c.code === 0 ? 'ok' : c.timedOut ? 'timed out' : `exit ${c.code}`}`).join(', ') || 'no checks'}` : ''}${e.verdict ? `; ${e.verdict}` : ''}`);
     for (const c of e.checks ?? []) if (c.output) out(c.output.split('\n').map((l) => `    | ${l}`).join('\n'));
   }
   if (a.approval) out(`  approved by ${a.approval.by}${a.approval.self ? ' (self, owner)' : ''}`);

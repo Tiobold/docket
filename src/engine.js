@@ -388,7 +388,7 @@ export class Engine {
     a = now;
     const evidence = {
       at: this.now(), baseSha, head, mergeTree: treeSha, files: files.slice(0, 200), fileCount: files.length, lines,
-      checks: checked.results.map(({ name, code, timedOut, ms, output }) => ({ name, code, timedOut, ms, ...(code === 0 ? {} : { output }) })),
+      checks: checked.results.map(({ name, code, timedOut, ms, output, skipped }) => ({ name, code, timedOut, ms, ...(skipped ? { skipped: true } : {}), ...(code === 0 && !skipped ? {} : { output }) })),
       passed: checked.ok, verdict: v.mode, because: v.because.slice(0, 20), ...(checked.reused ? { reusedFrom: prior.at } : {}),
     };
     if (!checked.ok) {
@@ -445,7 +445,7 @@ export class Engine {
         });
       }
       const stillWanted = () => { const now = this.attempt(a.id); return now?.status === 'verifying' && now.headSha === head; };
-      return await waitForGithub({ repo, sha: draft, required: policy.ci.github, timeoutSec: policy.ci.timeoutSec, stillWanted, skipped: policy.ci.skipped });
+      return await waitForGithub({ repo, sha: draft, required: policy.ci.github, timeoutSec: policy.ci.timeoutSec, stillWanted, skipped: policy.ci.skipped, draftPull: !!pull?.draft });
     } catch (e) {
       // A missing permission or a GitHub error is the attempt's answer, not a reason to retry forever.
       return { ok: false, results: [{ name: 'github', code: 1, timedOut: false, ms: 0, output: e.message }] };

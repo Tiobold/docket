@@ -2,7 +2,7 @@
 # cannot read /data (tokens, the mirror) or the server's environment (DOCKET_GIT_TOKEN).
 FROM node:22-bookworm-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git ca-certificates openssh-client procps \
+ && apt-get install -y --no-install-recommends git ca-certificates openssh-client procps python3 python3-yaml \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --create-home --shell /usr/sbin/nologin runner
 WORKDIR /app

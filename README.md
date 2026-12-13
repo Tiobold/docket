@@ -104,7 +104,8 @@ The pull request is a draft where the plan allows it. Workflows that skip drafts
 == false`) then report their jobs as skipped, and like branch protection docket counts a skipped check as passed: set
 `"draft": false` to open it ready for review, so those jobs run. `"skipped": "fail"` makes a named check that reports
 skipped fail the attempt instead, for repositories where a required check must always run; under `"*"` skipped checks
-are never required.
+are never required. Either way, a named check that was skipped is marked as skipped in the evidence, on the review page
+and in `docket show`, with the likely cause, so a check that never ran is not mistaken for one that passed.
 
 Local `checks` still run first when there are any; GitHub CI alone counts as evidence. Because GitHub runs the
 workflow files of the commit it is given, a change to `.github/**` always needs a person when `ci` is set. Evidence
@@ -270,7 +271,7 @@ All under `/v1/`, with `Authorization: Bearer <token>`, JSON in and out.
 - The isolation of checks is a separate Unix user inside one container. It keeps the token and the data away from
   checks. It is not a VM: don't run checks you would not run in CI.
 
-Requires Node 20+ and git 2.38+ (`git merge-tree --write-tree`). No npm dependencies.
+The Docker image also has `python3` and PyYAML, which many repositories' check scripts expect. Requires Node 20+ and git 2.38+ (`git merge-tree --write-tree`). No npm dependencies.
 
 ## License
 
