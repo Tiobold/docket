@@ -336,10 +336,14 @@ The Docker image also has `python3` and PyYAML, which many repositories' check s
 
 ## Releases
 
-Each version on npm has a git tag `v<version>` on the exact commit it was published from (npm records that commit).
-`.github/workflows/tag-releases.yml` creates the tags: hourly, after pushes to main, or by hand from the Actions tab.
-`npm publish` refuses to run from uncommitted changes or from a main that is not the one on GitHub, so the commit it
-records is always one the tag can point to.
+To release, change `version` in `package.json` and push to main. `.github/workflows/release.yml` then runs the tests,
+publishes that version to npm, tags the commit `v<version>` and creates a GitHub Release listing the commits since the
+previous one. It publishes through npm's trusted publishing, so no npm token is stored in GitHub, and each version
+carries a provenance statement linking it to the commit and the workflow run that built it.
+
+A version published by hand still gets its tag, on the commit npm recorded, and its Release, within the hour. `npm
+publish` refuses to run from uncommitted changes or from a main that differs from GitHub's, so that commit always
+exists on main.
 
 ## License
 

@@ -1,0 +1,49 @@
+name: Release
+# To release: change "version" in package.json and push to main. This workflow then runs the tests, publishes that
+# version to npm (trusted publishing: no npm token is stored here), tags the commit v<version> and creates a GitHub
+# Release with the commits since the previous one. Versions published by hand get their tag and Release too (hourly).
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write   # tags and Releases
+  id-token: write   # npm trusted publishing and provenance
+concurrency: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Is this version on npm yet?
+        id: v
+        run: |
+          v="$(node -p 'require("./package.json").version')"
+          if npm view "@consultingcloud/docket@$v" version >/dev/null 2>&1; then echo "new=false" >> "$GITHUB_OUTPUT"
+          else echo "new=true" >> "$GITHUB_OUTPUT"; echo "$v is not on npm: it will be tested and published"; fi
+      - name: Test
+        if: steps.v.outputs.new == 'true' && github.event_name != 'schedule'
+        run: npm test
+      - name: Publish to npm
+        if: steps.v.outputs.new == 'true' && github.event_name != 'schedule'
+        run: |
+          npm install -g npm@latest
+          npm publish --access public
+      - name: Tag published versions
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          scripts/tag-releases.sh
+          git push origin --tags
+      - name: GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/github-releases.sh
