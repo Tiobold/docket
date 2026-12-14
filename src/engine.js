@@ -260,17 +260,21 @@ export class Engine {
     return this.#set(a, status, { ...extra, endedAt: this.now() });
   }
 
-  /** Leases and deadlines. Nothing in the queue is expired mid-flight. */
+  /**
+   * Leases and deadlines. Nothing in the queue is expired mid-flight, and nothing waiting for a person: the lease bounds
+   * the agent's work, and an attempt with passing evidence that only needs an approval is no longer the agent's to finish.
+   */
   expire() {
     const t = this.now();
     const events = [];
+    const spared = [...IN_FLIGHT, 'awaiting-approval'];
     for (const a of this.attempts({ status: ACTIVE })) {
-      if (IN_FLIGHT.includes(a.status) || t <= a.leaseExpiresAt) continue;
+      if (spared.includes(a.status) || t <= a.leaseExpiresAt) continue;
       this.#finish(a, 'expired', { reason: 'its lease ran out' });
       events.push(this.emit('expired', { intent: a.intent, attempt: a.id, agent: a.agent }));
     }
     for (const i of this.intents({ status: 'open' })) {
-      if (t <= i.expiresAt || this.attempts({ intentId: i.id, status: IN_FLIGHT }).length) continue;
+      if (t <= i.expiresAt || this.attempts({ intentId: i.id, status: spared }).length) continue;
       for (const a of this.attempts({ intentId: i.id, status: ACTIVE })) this.#finish(a, 'expired', { reason: 'its intent expired' });
       this.store.put(INTENT + i.id, { ...i, status: 'expired', closedAt: t });
       events.push(this.emit('expired', { intent: i.id }));

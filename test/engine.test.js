@@ -225,6 +225,26 @@ test('leases run out; attempts cannot be submitted after; intents expire', async
   } finally { await t.done(); }
 });
 
+test('an attempt waiting for a person outlives its lease and its intent, then merges on approval', async () => {
+  const t = await setup();
+  try {
+    const bot = t.as('bot');
+    const i = await bot.file({ title: 'Touch a protected file' });
+    const a = await bot.start(i.id);
+    t.work(a, { 'secure/keys.txt': 'rotated\n' });
+    await bot.submit(a.id);
+    await t.server.drain();
+    assert.equal((await bot.attempt(a.id)).status, 'awaiting-approval');
+    t.clock.t += 3 * 24 * 3600_000; // a long weekend: far past the 1-hour lease and the intent's deadline
+    await t.server.drain();
+    assert.equal((await bot.attempt(a.id)).status, 'awaiting-approval', 'still waiting for a person');
+    assert.equal((await bot.intent(i.id)).status, 'open');
+    await t.as('ana').approve(a.id);
+    await t.server.drain();
+    assert.equal((await bot.attempt(a.id)).status, 'merged');
+  } finally { await t.done(); }
+});
+
 test('people revert a merged intent with a revert commit; agents cannot', async () => {
   const t = await setup();
   try {
