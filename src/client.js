@@ -119,7 +119,8 @@ export class Client {
   start(intentId, { model } = {}) { return this.call('POST', `/v1/intents/${intentId}/attempts`, { model }); }
   attempt(id) { return this.call('GET', `/v1/attempts/${id}`); }
   submit(id, { notes } = {}) { return this.call('POST', `/v1/attempts/${id}/submit`, { notes }); }
-  approve(id) { return this.call('POST', `/v1/attempts/${id}/approve`, {}); }
+  /** Approve as yourself; an agent granted approve-for passes { onBehalfOf, headSha } to carry a person's approval. */
+  approve(id, { onBehalfOf, headSha } = {}) { return this.call('POST', `/v1/attempts/${id}/approve`, { ...(onBehalfOf ? { onBehalfOf } : {}), ...(headSha ? { headSha } : {}) }); }
   reject(id, { reason } = {}) { return this.call('POST', `/v1/attempts/${id}/reject`, { reason }); }
   /** An attempt or an intent: the server works out which. */
   async abandon(id, { reason } = {}) {

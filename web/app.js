@@ -247,7 +247,7 @@ async function attemptView(id) {
     e ? [h('dt', {}, 'Change'), h('dd', {}, `${count(e.fileCount ?? e.files?.length, 'file')}, ${count(e.lines, 'line')}`)] : null,
     e ? [h('dt', {}, 'Merges'), h('dd', {}, e.verdict === 'auto' ? 'on evidence alone' : 'only with a person\'s approval')] : null,
     a.pull ? [h('dt', {}, 'Pull request'), h('dd', {}, a.pull.url ? h('a', { href: a.pull.url, target: '_blank', rel: 'noopener noreferrer' }, `#${a.pull.number}`) : `#${a.pull.number}`)] : null,
-    a.approval ? [h('dt', {}, 'Approved by'), h('dd', {}, `${a.approval.by}${a.approval.self ? ' (self, as owner)' : ''}`)] : null,
+    a.approval ? [h('dt', {}, 'Approved by'), h('dd', {}, `${a.approval.by}${a.approval.self ? ' (self, as owner)' : ''}${a.approval.via ? `, through ${a.approval.via}` : ''}`)] : null,
     a.mergeCommit ? [h('dt', {}, 'Merged as'), h('dd', {}, h('span.id', {}, a.mergeCommit.slice(0, 12)))] : null,
     a.reason ? [h('dt', {}, 'Reason'), h('dd', {}, a.reason)] : null,
   );

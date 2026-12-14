@@ -9,6 +9,7 @@ import { Engine, DocketError, ACTIVE } from './engine.js';
 import { identify, identifyHash, tokenHash, issueToken, checkGrant, revokeToken, listTokens, pruneTokens } from './auth.js';
 import { Oidc, oidcConfigFromEnv, matches } from './oidc.js';
 import { missingApprovals } from './policy.js';
+import { findPerson, recordSignIn } from './people.js';
 import { NAME } from './name.js';
 import { appConfigFromEnv, githubApp } from './ghapp.js';
 import { githubRepo } from './github.js';
@@ -73,6 +74,7 @@ export async function startServer({
   dataDir, url, port = 8788, host = '127.0.0.1', everyMs = 5000, now = () => Date.now(), log = () => {},
   publicUrl = process.env.DOCKET_PUBLIC_URL ?? null, slackWebhook = process.env.DOCKET_SLACK_WEBHOOK ?? null,
   notifyEvents = process.env.DOCKET_NOTIFY_EVENTS ?? null, oidc = oidcConfigFromEnv(), app = appConfigFromEnv(),
+  delegateDays = Number(process.env.DOCKET_DELEGATE_MAX_AGE_DAYS ?? 30),
 }) {
   const cwd = initData({ dataDir, url });
   // As a GitHub App: put a fresh installation token in DOCKET_GIT_TOKEN before the first fetch, and keep it fresh.
@@ -122,6 +124,8 @@ export async function startServer({
   const sameOrigin = (req) => {
     try { return new URL(String(req.headers.origin ?? '')).host === req.headers.host; } catch { return false; }
   };
+  // An owner by the identity provider's claims (DOCKET_OIDC_OWNERS) or by a live owner token of the same name.
+  const ownerOf = (person) => matches(person, oidc?.owners ?? []) || listTokens(dataDir).some((t) => t.name === person.name && t.kind === 'human' && t.owner && (!t.expiresAt || t.expiresAt > Date.now()));
   const attemptsLeft = new Map(); // sign-in attempts per address, per minute
   const limit = (req, n = 10) => {
     const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '').split(',')[0].trim();
@@ -178,8 +182,9 @@ export async function startServer({
       const { person, next } = r;
       if (oidc.allow.length && !matches(person, oidc.allow)) { log(`sign-in refused: ${person.email} is not allowed`); return fail(`${person.email} may not use this docket: ask whoever runs it`); }
       const name = nameFor(person);
-      const owner = matches(person, oidc.owners) || listTokens(dataDir).some((t) => t.name === name && t.kind === 'human' && t.owner && (!t.expiresAt || t.expiresAt > Date.now()));
+      const owner = ownerOf({ name, email: person.email, roles: person.roles, groups: person.groups });
       const by = { name, kind: 'human', owner, paths: null, maxLines: null, email: person.email, roles: person.roles, groups: person.groups, via: 'sso' };
+      try { recordSignIn(dataDir, { name, email: person.email, roles: person.roles ?? [], groups: person.groups ?? [] }); } catch (e) { log(`could not remember ${name}'s sign-in: ${e.message}`); }
       newSession(req, res, { sso: by });
       const cookie = res.getHeader('Set-Cookie');
       log(`${name} (${person.email}) signed in${owner ? ' as an owner' : ''}`);
@@ -196,6 +201,19 @@ export async function startServer({
   const cliCodes = new Map(); // code -> { challenge, grant, expires }
   const tokenView = ({ hash: _h, ...t }) => t;
   const canIssue = (by) => by.kind === 'human';
+
+  // An approval: the caller's own, or, with onBehalfOf, a person's carried by an agent the server granted approve-for.
+  // The person is checked as if they had clicked Approve themselves: known to this server, on the rule's approvers, and
+  // not approving their own work unless an owner the policy lets do so. The agent must name the head it showed them.
+  function approveFor(by, attemptId, b) {
+    const headSha = b.headSha === undefined || b.headSha === null ? null : String(b.headSha);
+    if (b.onBehalfOf === undefined || b.onBehalfOf === null) return engine.approve({ attemptId, by, headSha });
+    if (by.kind !== 'agent') throw new DocketError(400, 'people approve as themselves: leave out onBehalfOf');
+    if (!(by.scopes ?? []).includes('approve-for')) throw new DocketError(403, `${by.name} may not approve for people (${NAME} token scope ${by.name} approve-for, on the server)`);
+    const person = findPerson(dataDir, b.onBehalfOf, { now: now(), maxAgeDays: delegateDays });
+    if (!person) throw new DocketError(403, `${String(b.onBehalfOf).slice(0, 100)} is not a person this docket knows: they sign in on the page once (within ${delegateDays} days)`);
+    return engine.approve({ attemptId, by: { ...person, owner: ownerOf(person) }, via: by.name, headSha });
+  }
 
   async function api(req, res, path, q) {
     if (req.method === 'POST' && !/^application\/json\b/i.test(String(req.headers['content-type'] ?? ''))) throw new DocketError(415, 'send JSON');
@@ -308,7 +326,7 @@ export async function startServer({
       const b = await bodyOf(req);
       const attemptId = id(m[1]);
       const r = m[2] === 'submit' ? engine.submit({ attemptId, by, notes: b.notes ?? '' })
-        : m[2] === 'approve' ? engine.approve({ attemptId, by })
+        : m[2] === 'approve' ? approveFor(by, attemptId, b)
           : m[2] === 'reject' ? engine.reject({ attemptId, by, reason: b.reason ?? '' })
             : engine.abandon({ id: attemptId, by, reason: b.reason ?? '' });
       kick();
@@ -423,7 +441,7 @@ export function describe(e) {
     case 'conflict': return `🔁 attempt ${e.attempt} conflicts with the new base: back to ${e.agent}`;
     case 'failed': return `❌ attempt ${e.attempt}${who}: ${e.reason}${e.check ? ` ("${e.check}")` : ''}`;
     case 'awaiting-approval': return `✋ attempt ${e.attempt} passed its checks and needs a person: ${(e.because ?? []).join(', ')}`;
-    case 'approved': return `✅ attempt ${e.attempt} approved${who}${e.self ? ' (self-approved, as owner)' : ''}`;
+    case 'approved': return `✅ attempt ${e.attempt} approved${who}${e.self ? ' (self-approved, as owner)' : ''}${e.via ? `, through ${e.via}` : ''}`;
     case 'merged': return `🔀 intent ${e.intent} merged into ${e.base}: attempt ${e.attempt} by ${e.agent}${e.approvedBy ? `, ${e.selfApproved ? 'self-approved by' : 'approved by'} ${e.approvedBy}` : ''}`;
     case 'landing': return `🛬 attempt ${e.attempt} handed to GitHub's merge queue as #${e.pull}${e.state === 'waiting' ? ' (auto-merge on: it queues once GitHub allows)' : ''}`;
     case 'token-issued': return `🔑 ${e.by} issued ${e.kind === 'human' ? 'a command-line' : 'an agent'} token for ${e.name}${e.paths ? ` (paths ${e.paths.join(', ')})` : ''}, until ${new Date(e.expiresAt).toISOString().slice(0, 10)}`;
