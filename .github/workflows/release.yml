@@ -9,7 +9,7 @@ on:
     - cron: "17 * * * *"
   workflow_dispatch:
 permissions:
-  contents: write   # tags and Releases
+  contents: read    # tags and Releases use the release App's token
   id-token: write   # npm trusted publishing and provenance
 concurrency: release
 jobs:
@@ -44,11 +44,25 @@ jobs:
           v="$(node -p 'require("./package.json").version')"
           for i in $(seq 1 60); do npm view "@consultingcloud/docket@$v" gitHead 2>/dev/null | grep -q . && exit 0; sleep 10; done
           echo "::warning::$v is not listed on npm after 10 minutes; the hourly run will tag it"
+      # Tags and Releases need a token with the Workflows permission: GitHub refuses the workflow's own token any tag
+      # on a commit that holds workflow files. A GitHub App installed on this repository gives a short-lived one.
+      - name: Token for tags and Releases
+        id: app
+        if: vars.RELEASE_APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - name: No release App configured
+        if: steps.app.outputs.token == ''
+        run: echo "::warning::Set the RELEASE_APP_ID variable and RELEASE_APP_PRIVATE_KEY secret to tag and release published versions"
       - name: Tag published versions
+        if: steps.app.outputs.token != ''
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: scripts/tag-releases.sh
       - name: GitHub Releases
+        if: steps.app.outputs.token != ''
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
         run: scripts/github-releases.sh

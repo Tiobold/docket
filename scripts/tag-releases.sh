@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tags every version of the package on npm as v<version>, at the commit npm recorded when it was published (gitHead).
 # Pre-release versions are skipped. Idempotent: existing tags are left alone. Refuses a version whose commit is not on main or has another version in
-# package.json. Run by .github/workflows/release.yml, where each tag is created with its GitHub Release
-# (lightweight); locally it makes annotated tags with git (then: git push origin --tags).
+# package.json. Run by .github/workflows/release.yml (through the API); locally it makes the tags with git
+# (then: git push origin --tags).
 set -euo pipefail
 PKG="$(node -p 'require("./package.json").name')"
 git fetch --quiet --tags origin main
@@ -20,13 +20,11 @@ for v in $(npm view "$PKG" versions --json | node -pe 'JSON.parse(require("fs").
   fi
   msg="$PKG $v, as published to npm"
   if [ -n "${GITHUB_REPOSITORY:-}" ]; then
-    # In Actions the workflow's token may not create a tag on a commit that holds workflow files, by git or by the
-    # refs API. Creating the Release with --target makes GitHub create the tag itself.
-    git tag "$tag" "$sha"   # local only, for the notes
-    scripts/release-notes.sh "$tag" > "${RUNNER_TEMP:-/tmp}/notes.md"
-    latest="$(git tag --list 'v*' --sort=-v:refname | grep -v -- - | head -1)"
-    gh release create "$tag" --target "$sha" --title "$tag" --notes-file "${RUNNER_TEMP:-/tmp}/notes.md" --latest="$([ "$tag" = "$latest" ] && echo true || echo false)"
-    git fetch --quiet --force origin "refs/tags/$tag:refs/tags/$tag"
+    # In Actions, through the API with the release App's token. The workflow's own token may not create a tag on a
+    # commit that holds workflow files, by any route.
+    obj="$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="$tag" -f message="$msg" -f object="$sha" -f type=commit --jq .sha)"
+    gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$obj" --silent
+    git fetch --quiet origin "refs/tags/$tag:refs/tags/$tag"
   else
     GIT_COMMITTER_DATE="$(git show -s --format=%cI "$sha")" git tag -a "$tag" "$sha" -m "$msg"
   fi
