@@ -62,7 +62,8 @@ Checks run the change's own code, so docket treats them as hostile. They run on 
 `DOCKET_GIT_TOKEN`). The copy is a git repository with two commits: the base, then the merge result on top of it, on
 the branch `docket/check`. The base is also at `origin/<base branch>` and in `DOCKET_BASE_SHA`, so a check can work on
 the change alone (`git diff --name-only "$DOCKET_BASE_SHA" HEAD`), which is what large repositories need, without
-seeing any other history. In the Docker image they run as an unprivileged user who cannot read the data directory or the
+seeing any other history. They also get the intent: `DOCKET_INTENT`, `DOCKET_INTENT_TITLE` and
+`DOCKET_INTENT_DESCRIPTION`, so a check can hold the change to the spec the intent states. In the Docker image they run as an unprivileged user who cannot read the data directory or the
 server's process. Anything a check leaves running is killed when it exits. They still have the network and the CPU,
 so give the box nothing else worth stealing.
 
@@ -95,6 +96,23 @@ the page says who may approve which files and greys Approve out for everyone els
 person, as before. A GitHub team (`@org/team`) is refused: docket cannot read GitHub teams, so map the team to an app
 role or group in your identity provider.
 
+### Spec first: what an intent must say
+
+```json
+"intents": {
+  "titlePattern": "^[A-Z][A-Z0-9]+-\\d+ ",
+  "minDescription": 200,
+  "descriptionMatches": ["^#* *Why", "GIVEN[\\s\\S]*THEN|docs/specs/"],
+  "hint": "Start the title with the ticket key. The description is the spec: why, and the scenarios it must satisfy."
+}
+```
+
+With `intents`, docket refuses to file an intent that does not say what the repository needs before work starts: a
+title matching `titlePattern` (a ticket key, say), a description of at least `minDescription` characters, and one
+matching every pattern in `descriptionMatches` (case-insensitive, `^` and `$` per line). The refusal names each miss
+and adds the `hint`. Nothing is stored, no branch is cut, so no code exists without a spec. The rules come from the
+intent's base, like the rest of docket.json.
+
 ### Your existing CI (GitHub Actions)
 
 Checks can also be the workflows you already have. Add:
@@ -107,7 +125,8 @@ docket pushes the merge result to `docket/ci/<attempt>` and opens a pull request
 that run `on: pull_request` run unchanged. It waits for the named jobs (the names GitHub shows for the checks; `"*"`
 means all that report), then closes the pull request and deletes the branch. It never merges through that pull
 request: when the evidence is in, it pushes the merge as usual. Failures come back to the agent with links to the
-runs. Use `"trigger": "push"` for workflows that run on push (they must include `docket/ci/**` in their branches).
+runs. The pull request's body ends with the intent's description, so workflows that read the body (a spec link, the
+requirements a change satisfies) see what a person's pull request would carry. Use `"trigger": "push"` for workflows that run on push (they must include `docket/ci/**` in their branches).
 
 The pull request is a draft where the plan allows it. Workflows that skip drafts (`if: github.event.pull_request.draft
 == false`) then report their jobs as skipped, and like branch protection docket counts a skipped check as passed: set

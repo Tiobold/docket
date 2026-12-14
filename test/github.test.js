@@ -184,6 +184,34 @@ test('GitHub CI: a token without the permissions fails the attempt with what to 
   } finally { await t.done(); }
 });
 
+test('GitHub CI: the CI pull request carries the intent description, for workflows that read the body', async () => {
+  const t = await ciSetup();
+  try {
+    const c = t.as('bot');
+    const i = await c.file({ title: 'PROJ-9 Body', description: '## Why\nIt matters.\n\nSATISFIES: R-4' });
+    const a = await c.start(i.id);
+    t.work(a, { 'src/app.txt': 'body\n' });
+    await c.submit(a.id);
+    await t.server.drain();
+    assert.equal((await c.attempt(a.id)).status, 'merged');
+    assert.match(gh.pulls[0].body, /^docket is checking attempt/);
+    assert.match(gh.pulls[0].body, /\n---\n\n## Why\nIt matters\.\n\nSATISFIES: R-4$/);
+  } finally { await t.done(); }
+});
+
+test('policy: intents is validated', async () => {
+  const { parsePolicy, intentProblems } = await import('../src/policy.js');
+  assert.equal(parsePolicy('{}').intents, null);
+  assert.equal(parsePolicy('{"intents":{}}').intents, null, 'no rule, no restriction');
+  assert.throws(() => parsePolicy('{"intents":{"titlePattern":"("}}'), /intents.titlePattern is not a valid regular expression/);
+  assert.throws(() => parsePolicy('{"intents":{"minDescription":-1}}'), /minDescription/);
+  assert.throws(() => parsePolicy('{"intents":{"descriptionMatches":"Why"}}'), /descriptionMatches is a list/);
+  assert.throws(() => parsePolicy('{"intents":{"descriptionMatches":["["]}}'), /descriptionMatches\[0\]/);
+  const p = parsePolicy('{"intents":{"titlePattern":"^[A-Z]+-\\\\d+ ","descriptionMatches":["^why"]}}');
+  assert.deepEqual(intentProblems({ title: 'ABC-1 x', description: 'Some text\nWHY it matters' }, p), [], 'description patterns ignore case and match per line');
+  assert.equal(intentProblems({ title: 'x', description: '' }, p).length, 2);
+});
+
 test('policy: ci is validated', async () => {
   const { parsePolicy, verdict } = await import('../src/policy.js');
   assert.throws(() => parsePolicy('{"ci":{"github":[]}}'), /ci is/);

@@ -405,3 +405,41 @@ test('agents still may never change protected paths, even when an owner exists',
     assert.equal((await bot.attempt(a.id)).status, 'rejected');
   } finally { await t.done(); }
 });
+
+test('intents: docket.json can require a ticket key and a spec before any work starts', async () => {
+  const { POLICY } = await import('./helpers.js');
+  const intents = { titlePattern: '^[A-Z][A-Z0-9]+-\\d+ ', minDescription: 40, descriptionMatches: ['^#* *Why', 'GIVEN[\\s\\S]*THEN|openspec/changes/'], hint: 'See docs/ai/docket.md.' };
+  const t = await setup({ policy: { ...POLICY, intents } });
+  try {
+    const bot = t.as('bot');
+    await assert.rejects(bot.file({ title: 'Fix the timeout' }), (e) => {
+      assert.equal(e.status, 400);
+      assert.match(e.message, /does not accept this intent: the title does not match/);
+      assert.match(e.message, /fewer than 40/);
+      assert.match(e.message, /See docs\/ai\/docket\.md\./);
+      return true;
+    });
+    await assert.rejects(bot.file({ title: 'PROJ-1 Fix the timeout', description: 'Why: it times out.\nIt should not time out any more, really.' }), /does not match GIVEN/);
+    const small = await bot.file({ title: 'PROJ-1 Fix the timeout', description: '## Why\nIt times out.\n\nGIVEN a slow login WHEN it takes 20 s THEN it still succeeds.' });
+    assert.equal(small.status, 'open');
+    const feature = await bot.file({ title: 'PROJ-2 Timeline', description: 'Why: part of a feature.\nSpec: openspec/changes/PROJ-2-timeline, SATISFIES: R-1' });
+    assert.equal(feature.status, 'open');
+    assert.equal((await bot.intents('open')).length, 2, 'refused intents were not stored');
+  } finally { await t.done(); }
+});
+
+test('checks see the intent: DOCKET_INTENT_TITLE and DOCKET_INTENT_DESCRIPTION', async () => {
+  const { POLICY } = await import('./helpers.js');
+  const run = 'test "$DOCKET_INTENT_TITLE" = "PROJ-7 Show it" && printf "%s" "$DOCKET_INTENT_DESCRIPTION" | grep -q "SATISFIES: R-2" || { echo "intent not visible"; exit 1; }';
+  const t = await setup({ policy: { ...POLICY, checks: [{ name: 'intent', run, timeoutSec: 30 }] } });
+  try {
+    const bot = t.as('bot');
+    const i = await bot.file({ title: 'PROJ-7 Show it', description: 'Why: users need it.\nSATISFIES: R-2' });
+    const a = await bot.start(i.id);
+    t.work(a, { 'src/app.txt': 'shown\n' });
+    await bot.submit(a.id);
+    await t.server.drain();
+    const s = await bot.attempt(a.id);
+    assert.equal(s.status, 'merged', `${s.reason}\n${s.evidence?.checks?.[0]?.output ?? ''}`);
+  } finally { await t.done(); }
+});
