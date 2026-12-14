@@ -341,6 +341,11 @@ publishes that version to npm, tags the commit `v<version>` and creates a GitHub
 previous one. It publishes through npm's trusted publishing, so no npm token is stored in GitHub, and each version
 carries a provenance statement linking it to the commit and the workflow run that built it.
 
+Tags and Releases are made with a token from a small GitHub App (Contents and Workflows: read and write, installed on
+this repository only), given as the `RELEASE_APP_ID` variable and `RELEASE_APP_PRIVATE_KEY` secret. The workflow's own
+token cannot do it: GitHub refuses it any tag on a commit that contains workflow files. Without the App the workflow
+still publishes, and warns.
+
 A version published by hand still gets its tag, on the commit npm recorded, and its Release, within the hour. `npm
 publish` refuses to run from uncommitted changes or from a main that differs from GitHub's, so that commit always
 exists on main.
