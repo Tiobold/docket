@@ -114,7 +114,7 @@ test('a server running as the App gets its token before the first fetch, merges,
     assert.equal(done.status, 'merged', done.reason);
     assert.deepEqual(done.evidence.checks.map((c) => [c.name, c.code]), [['tests', 0], ['sandbox', 0]]);
   } finally {
-    await t.server.stop();
+    await t.done();
     process.env.DOCKET_GIT_TOKEN = saved.DOCKET_GIT_TOKEN;
   }
 });

@@ -4,10 +4,12 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { setup } from './helpers.js';
 import { main } from '../src/cli.js';
 
-const BIN = new URL('../bin/docket.js', import.meta.url).pathname;
+// fileURLToPath, not .pathname: a path with a space would stay percent-encoded and the child would not start.
+const BIN = fileURLToPath(new URL('../bin/docket.js', import.meta.url));
 
 /** Talk to `docket mcp` over stdio, the way an agent host does. */
 function mcp(env) {
@@ -23,8 +25,19 @@ function mcp(env) {
       waiting.get(msg.id)?.(msg);
     }
   });
+  // If the server dies, fail every pending call instead of waiting forever.
+  let exited = null;
+  child.on('exit', (code, signal) => {
+    exited = new Error(`docket mcp exited (${signal ?? code}) before answering`);
+    for (const done of waiting.values()) done(null);
+  });
   let id = 0;
-  const call = (method, params) => new Promise((resolve) => { const k = ++id; waiting.set(k, resolve); child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: k, method, params }) + '\n'); });
+  const call = (method, params) => new Promise((resolve, reject) => {
+    if (exited) return reject(exited);
+    const k = ++id;
+    waiting.set(k, (msg) => (msg ? resolve(msg) : reject(exited)));
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: k, method, params }) + '\n');
+  });
   const tool = async (name, args) => {
     const r = await call('tools/call', { name, arguments: args });
     const text = r.result.content[0].text;
