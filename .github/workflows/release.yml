@@ -45,11 +45,9 @@ jobs:
           for i in $(seq 1 60); do npm view "@consultingcloud/docket@$v" gitHead 2>/dev/null | grep -q . && exit 0; sleep 10; done
           echo "::warning::$v is not listed on npm after 10 minutes; the hourly run will tag it"
       - name: Tag published versions
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          scripts/tag-releases.sh
-          git push origin --tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/tag-releases.sh
       - name: GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tags every version of the package on npm as v<version>, at the commit npm recorded when it was published (gitHead).
 # Pre-release versions are skipped. Idempotent: existing tags are left alone. Refuses a version whose commit is not on main or has another version in
-# package.json. Run by .github/workflows/release.yml; works locally too (then: git push origin --tags).
+# package.json. Run by .github/workflows/release.yml, which creates tags through the API;
+# locally it makes them with git (then: git push origin --tags).
 set -euo pipefail
 PKG="$(node -p 'require("./package.json").name')"
 git fetch --quiet --tags origin main
@@ -17,6 +18,14 @@ for v in $(npm view "$PKG" versions --json | node -pe 'JSON.parse(require("fs").
   if [ "$(git show "$sha:package.json" | node -pe 'JSON.parse(require("fs").readFileSync(0)).version')" != "$v" ]; then
     echo "::warning::$sha does not have version $v in package.json; not tagged"; continue
   fi
-  GIT_COMMITTER_DATE="$(git show -s --format=%cI "$sha")" git tag -a "$tag" "$sha" -m "$PKG $v, as published to npm"
+  msg="$PKG $v, as published to npm"
+  if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+    # In Actions, through the API: GitHub refuses a git push of a tag onto a commit that holds workflow files.
+    obj="$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="$tag" -f message="$msg" -f object="$sha" -f type=commit --jq .sha)"
+    gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$obj" --silent
+    git fetch --quiet origin "refs/tags/$tag:refs/tags/$tag"
+  else
+    GIT_COMMITTER_DATE="$(git show -s --format=%cI "$sha")" git tag -a "$tag" "$sha" -m "$msg"
+  fi
   echo "tagged $tag at $sha"
 done
