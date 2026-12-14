@@ -67,6 +67,21 @@ seeing any other history. They also get the intent: `DOCKET_INTENT`, `DOCKET_INT
 server's process. Anything a check leaves running is killed when it exits. They still have the network and the CPU,
 so give the box nothing else worth stealing.
 
+### As a GitHub App
+
+Instead of a personal token, the server can run as a GitHub App, so its merges, branches and CI pull requests are the
+App's bot and not a person. Set `DOCKET_GITHUB_APP_ID` (the App's ID or client ID) and
+`DOCKET_GITHUB_APP_PRIVATE_KEY_FILE` (its private key, PEM), and leave `DOCKET_GIT_TOKEN` unset: the server refuses
+both. At start, and again whenever less than 15 minutes are left, it signs a JWT with the key and asks GitHub for an
+installation token limited to the one repository it serves and to **Contents: write**, **Pull requests: write**,
+**Checks: read** and **Commit statuses: read** (`DOCKET_GITHUB_APP_PERMISSIONS`, e.g.
+`contents:write,checks:read`, to ask for less or more; add `workflows:write` only if workflow changes must merge). The
+App must be installed on the repository with at least those permissions. Checks never see the key or the token: keep
+the key file readable by the server's user only (in the Docker image, owned by root with mode 600).
+
+If `main` is protected, the App, not a person, is what you add as a bypass actor. Every holder of a key of that App
+can then push to `main`, so give the server a key of its own, and prefer an App used by nothing else.
+
 ## docket.json
 
 ```json

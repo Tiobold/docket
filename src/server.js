@@ -10,6 +10,8 @@ import { identify, identifyHash, tokenHash, issueToken, checkGrant, revokeToken,
 import { Oidc, oidcConfigFromEnv, matches } from './oidc.js';
 import { missingApprovals } from './policy.js';
 import { NAME } from './name.js';
+import { appConfigFromEnv, githubApp } from './ghapp.js';
+import { githubRepo } from './github.js';
 
 // docket serve: one process per repository, on any machine that can push to it. It keeps a bare mirror, owns all docket
 // state (and pushes it to the remote under refs/docket/*), answers the API agents and people use, and runs the queue.
@@ -70,9 +72,19 @@ const ID = /^[0-9a-f]{6}$/;
 export async function startServer({
   dataDir, url, port = 8788, host = '127.0.0.1', everyMs = 5000, now = () => Date.now(), log = () => {},
   publicUrl = process.env.DOCKET_PUBLIC_URL ?? null, slackWebhook = process.env.DOCKET_SLACK_WEBHOOK ?? null,
-  notifyEvents = process.env.DOCKET_NOTIFY_EVENTS ?? null, oidc = oidcConfigFromEnv(),
+  notifyEvents = process.env.DOCKET_NOTIFY_EVENTS ?? null, oidc = oidcConfigFromEnv(), app = appConfigFromEnv(),
 }) {
   const cwd = initData({ dataDir, url });
+  // As a GitHub App: put a fresh installation token in DOCKET_GIT_TOKEN before the first fetch, and keep it fresh.
+  let renew = null;
+  if (app) {
+    const tokens = githubApp({ ...app, repo: githubRepo(cwd, REMOTE), now });
+    process.env.DOCKET_GIT_TOKEN = await tokens.token();
+    renew = setInterval(() => {
+      tokens.token().then((t) => { process.env.DOCKET_GIT_TOKEN = t; }, (e) => log(`github app: ${e.message}`));
+    }, 60_000);
+    renew.unref?.();
+  }
   let notify = () => {};
   const engine = new Engine({ cwd, remote: REMOTE, now, onEvent: (e) => { log(describe(e)); notify(e); } });
   notify = makeNotifier({ webhook: slackWebhook, publicUrl, events: notifyEvents, engine, log });
@@ -367,7 +379,7 @@ export async function startServer({
     url: local,
     engine,
     drain: async () => { while (busy) await new Promise((r) => setTimeout(r, 10)); await work(); },
-    stop: () => new Promise((ok) => { stopped = true; clearTimeout(timer); server.close(() => ok()); server.closeAllConnections?.(); }),
+    stop: () => new Promise((ok) => { stopped = true; clearTimeout(timer); clearInterval(renew); server.close(() => ok()); server.closeAllConnections?.(); }),
   };
 }
 

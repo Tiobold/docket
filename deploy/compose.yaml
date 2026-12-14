@@ -6,7 +6,10 @@ services:
     restart: unless-stopped
     environment:
       DOCKET_REPO: ${DOCKET_REPO:?set DOCKET_REPO in .env}
-      DOCKET_GIT_TOKEN: ${DOCKET_GIT_TOKEN:?set DOCKET_GIT_TOKEN in .env}
+      DOCKET_GIT_TOKEN: ${DOCKET_GIT_TOKEN:-}               # or the GitHub App below, not both
+      DOCKET_GITHUB_APP_ID: ${DOCKET_GITHUB_APP_ID:-}
+      DOCKET_GITHUB_APP_PRIVATE_KEY_FILE: ${DOCKET_GITHUB_APP_ID:+/run/secrets/github-app.pem}
+      DOCKET_GITHUB_APP_PERMISSIONS: ${DOCKET_GITHUB_APP_PERMISSIONS:-}
       DOCKET_CHECK_ENV: ${DOCKET_CHECK_ENV:-}
       DOCKET_PUBLIC_URL: https://${DOCKET_DOMAIN}
       DOCKET_SLACK_WEBHOOK: ${DOCKET_SLACK_WEBHOOK:-}
@@ -19,6 +22,7 @@ services:
       DOCKET_OIDC_LABEL: ${DOCKET_OIDC_LABEL:-}
     volumes:
       - docket-data:/data
+      - ${DOCKET_GITHUB_APP_KEY_HOST_PATH:-/dev/null}:/run/secrets/github-app.pem:ro
     expose:
       - "8788"                      # only Caddy reaches it
     healthcheck:
