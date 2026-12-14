@@ -52,19 +52,9 @@ Node 20+ and git 2.38+. No dependencies.
 
 ## How it runs
 
-```mermaid
-flowchart LR
-  agent["Agent<br/>CLI or MCP"] -- "push its own branch" --> remote[("Git remote")]
-  agent -- "file, start, submit" --> docket["Docket server<br/>queue, rules, checks"]
-  docket -- "judge the merge result" --> verdict{"Verdict"}
-  verdict -- "green, allowed" --> main["Pushes to main"]
-  verdict -- "needs a person" --> person["Review page<br/>named approvers"]
-  verdict -- "red or conflict" --> agent
-  person -- "approve" --> main
-  main --> remote
-```
+![How Docket fits together](docs/diagrams/parts.svg)
 
-Diagrams of the parts, the full decision flow, attempt states, agent sign-in and GitHub Actions are in
+The full decision flow, the parts, attempt states, agent sign-in and GitHub Actions are in
 [docs/architecture.md](docs/architecture.md).
 
 One `docket serve` per repository, on any machine that can push to it. It keeps a bare mirror, runs the queue, and
