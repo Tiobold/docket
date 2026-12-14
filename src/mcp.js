@@ -7,7 +7,7 @@ import { NAME } from './name.js';
 // token allows, nothing more.
 
 const INSTRUCTIONS = `Docket is how you land code in this repository. You do not push to the main branch, open pull requests or merge.
-1. docket_list_intents to see what is open, or docket_file_intent to file one (a title saying what should be true when it is done).
+1. docket_list_intents to see what is open, or docket_file_intent to file one (a title saying what should be true when it is done, and a description that is the spec: why, and how you will know it is done). The repository's docket.json may require a title format or a description; a refusal says what is missing.
 2. docket_start_attempt on an intent: you get your own branch and a lease. Follow the "next" steps it returns (fetch, switch, commit, push the branch).
 3. docket_submit the attempt. Docket merges your branch onto the newest base, checks the scope and runs the checks on that merge result, then merges it, asks a person, or hands it back. By default the call waits for the verdict.
 4. Read the result's status. merged: done. conflict: the base moved, merge it into your branch, push, submit again. failed: read reason and evidence.checks[].output, fix, push, submit again. awaiting-approval: a person decides; stop or wait with docket_wait.
@@ -21,7 +21,7 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { status: { type: 'string', enum: ['open', 'merged', 'abandoned', 'expired', 'reverted', 'all'] } } },
   },
   {
-    name: 'docket_file_intent', description: 'File a new intent: what should be true when the work is done. Optionally scope it to paths (globs).',
+    name: 'docket_file_intent', description: 'File a new intent: what should be true when the work is done, with its spec as the description. Optionally scope it to paths (globs). The repository may refuse an intent that lacks what its docket.json requires (a ticket key in the title, a spec in the description); the refusal says what.',
     inputSchema: { type: 'object', required: ['title'], properties: { title: str, description: str, paths: { type: 'array', items: str }, base: { ...str, description: 'target branch; defaults to the default branch' } } },
   },
   { name: 'docket_show', description: 'An intent (with its attempts) or an attempt (with evidence and next steps), by id.', inputSchema: { type: 'object', required: ['id'], properties: { id: str } } },

@@ -23,7 +23,12 @@ import { matchesAny } from './glob.js';
 //                                                     named check that reports "skipped" counts as passed;
 //   "ci": { ..., "mustRun": { "main-validation": ["force-app/**"] } }
 //                                                     a check that may skip, except when the change touches these
-//   "land": "docket"                                  or "github-merge-queue": a pull request through GitHub's queue
+//   "land": "docket",                                 or "github-merge-queue": a pull request through GitHub's queue
+//   "intents": { "titlePattern": "^[A-Z]+-\\d+ ", "minDescription": 200, "descriptionMatches": ["^#* *Why"],
+//                "hint": "start the title with the ticket key; the description is the spec" }
+//                                                     what an intent must say before any work starts: spec first.
+//                                                     Patterns are regular expressions; descriptionMatches all have
+//                                                     to match (case-insensitive, ^ and $ per line)
 // }
 //
 // With no checks there is no evidence, so nothing merges without a human: "auto" needs at least one check.
@@ -76,7 +81,39 @@ export function parsePolicy(text) {
       draft: c.draft ?? true, skipped: c.skipped ?? 'pass', mustRun: c.mustRun ?? {},
     };
   } else p.ci = null;
+  p.intents = parseIntents(p.intents);
   return p;
+}
+
+function parseIntents(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new PolicyError('intents is { "titlePattern": "regex", "minDescription": 200, "descriptionMatches": ["regex", ...], "hint": "..." }');
+  const regex = (src, what, flags) => {
+    if (typeof src !== 'string' || !src) throw new PolicyError(`${what} is a regular expression, as a string`);
+    try { return new RegExp(src, flags); } catch (e) { throw new PolicyError(`${what} is not a valid regular expression: ${e.message}`); }
+  };
+  if (raw.minDescription !== undefined && !(Number.isInteger(raw.minDescription) && raw.minDescription >= 0)) throw new PolicyError('intents.minDescription is a whole number of characters');
+  if (raw.descriptionMatches !== undefined && !Array.isArray(raw.descriptionMatches)) throw new PolicyError('intents.descriptionMatches is a list of regular expressions');
+  if (raw.hint !== undefined && typeof raw.hint !== 'string') throw new PolicyError('intents.hint is a string');
+  const intents = {
+    titlePattern: raw.titlePattern === undefined ? null : regex(raw.titlePattern, 'intents.titlePattern', ''),
+    minDescription: raw.minDescription ?? 0,
+    descriptionMatches: (raw.descriptionMatches ?? []).map((src, i) => regex(src, `intents.descriptionMatches[${i}]`, 'im')),
+    hint: raw.hint ?? '',
+  };
+  return intents.titlePattern || intents.minDescription || intents.descriptionMatches.length ? intents : null;
+}
+
+/** What an intent is missing under the policy's "intents" rules: [] when it may be filed. */
+export function intentProblems({ title, description = '' }, policy) {
+  const rules = policy.intents;
+  if (!rules) return [];
+  const problems = [];
+  if (rules.titlePattern && !rules.titlePattern.test(title)) problems.push(`the title does not match ${rules.titlePattern.source}`);
+  const text = String(description ?? '').trim();
+  if (text.length < rules.minDescription) problems.push(`the description has ${text.length} characters, fewer than ${rules.minDescription}`);
+  for (const rx of rules.descriptionMatches) if (!rx.test(text)) problems.push(`the description does not match ${rx.source}`);
+  return problems;
 }
 
 export function loadPolicy(baseRef, cwd) {

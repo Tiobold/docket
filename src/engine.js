@@ -6,7 +6,7 @@ import { git, run, revParse } from './git.js';
 import { REFS, BRANCH_PREFIX, NAME } from './name.js';
 import { Store } from './store.js';
 import { OpLog } from './log.js';
-import { loadPolicy, verdict, PolicyError, approversFor, missingApprovals, mustRunFor } from './policy.js';
+import { loadPolicy, verdict, PolicyError, approversFor, missingApprovals, mustRunFor, intentProblems } from './policy.js';
 import { runChecks } from './checks.js';
 import { githubRepo, waitForGithub, openCiPull, closeCiPull, openLandingPull, updatePullBody, enqueue, landingState } from './github.js';
 import { matchesAny } from './glob.js';
@@ -125,6 +125,9 @@ export class Engine {
     base ||= this.defaultBranch();
     if (!revParse(`refs/heads/${base}`, this.cwd)) throw bad(`no branch ${base} on the remote`);
     const policy = this.policy(base);
+    // Spec first: docket.json can say what an intent must state before any work on it starts.
+    const problems = intentProblems({ title: title.trim(), description }, policy);
+    if (problems.length) throw bad(`docket.json on ${base} does not accept this intent: ${problems.join('; ')}.${policy.intents.hint ? ` ${policy.intents.hint}` : ''}`);
     const id = newId();
     const overlaps = this.intents({ status: 'open' }).filter((o) => o.base === base && scopesOverlap(o.paths, paths)).map((o) => o.id);
     const intent = {
@@ -257,17 +260,21 @@ export class Engine {
     return this.#set(a, status, { ...extra, endedAt: this.now() });
   }
 
-  /** Leases and deadlines. Nothing in the queue is expired mid-flight. */
+  /**
+   * Leases and deadlines. Nothing in the queue is expired mid-flight, and nothing waiting for a person: the lease bounds
+   * the agent's work, and an attempt with passing evidence that only needs an approval is no longer the agent's to finish.
+   */
   expire() {
     const t = this.now();
     const events = [];
+    const spared = [...IN_FLIGHT, 'awaiting-approval'];
     for (const a of this.attempts({ status: ACTIVE })) {
-      if (IN_FLIGHT.includes(a.status) || t <= a.leaseExpiresAt) continue;
+      if (spared.includes(a.status) || t <= a.leaseExpiresAt) continue;
       this.#finish(a, 'expired', { reason: 'its lease ran out' });
       events.push(this.emit('expired', { intent: a.intent, attempt: a.id, agent: a.agent }));
     }
     for (const i of this.intents({ status: 'open' })) {
-      if (t <= i.expiresAt || this.attempts({ intentId: i.id, status: IN_FLIGHT }).length) continue;
+      if (t <= i.expiresAt || this.attempts({ intentId: i.id, status: spared }).length) continue;
       for (const a of this.attempts({ intentId: i.id, status: ACTIVE })) this.#finish(a, 'expired', { reason: 'its intent expired' });
       this.store.put(INTENT + i.id, { ...i, status: 'expired', closedAt: t });
       events.push(this.emit('expired', { intent: i.id }));
@@ -382,7 +389,7 @@ export class Engine {
     if (reuse) {
       checked = { ok: true, results: prior.checks.map((c) => ({ ...c, output: '' })), reused: true };
     } else {
-      checked = await runChecks(draft, policy.checks, { cwd: this.cwd, base: baseSha, baseName: intent.base, env: { DOCKET_INTENT: intent.id, DOCKET_ATTEMPT: a.id, DOCKET_BASE: intent.base } });
+      checked = await runChecks(draft, policy.checks, { cwd: this.cwd, base: baseSha, baseName: intent.base, env: { DOCKET_INTENT: intent.id, DOCKET_ATTEMPT: a.id, DOCKET_BASE: intent.base, DOCKET_INTENT_TITLE: intent.title, DOCKET_INTENT_DESCRIPTION: intent.description ?? '' } });
       if (checked.ok && policy.ci) {
         const ci = await this.#githubCi({ a, intent, draft, policy, head, files });
         checked = { ok: ci.ok, results: [...checked.results, ...ci.results] };
@@ -448,7 +455,9 @@ export class Engine {
       if (policy.ci.trigger === 'pull_request') {
         pull = await openCiPull({
           repo, branch, base: intent.base, title: intent.title, draft: policy.ci.draft,
-          body: `docket is checking attempt ${a.id} of intent ${intent.id} (by ${a.agent}): this is the merge result onto ${intent.base}.\n\nThis pull request only runs CI. docket closes it when the checks finish; do not merge it.`,
+          // The intent's description follows, so workflows that read the pull request body see what a person's pull
+          // request would carry (the spec, the requirements it satisfies).
+          body: `docket is checking attempt ${a.id} of intent ${intent.id} (by ${a.agent}): this is the merge result onto ${intent.base}.\n\nThis pull request only runs CI. docket closes it when the checks finish; do not merge it.${intent.description ? `\n\n---\n\n${intent.description}` : ''}`,
         });
       }
       const stillWanted = () => { const now = this.attempt(a.id); return now?.status === 'verifying' && now.headSha === head; };
