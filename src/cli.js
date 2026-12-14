@@ -42,7 +42,8 @@ Agents and people (DOCKET_URL and DOCKET_TOKEN, or ${NAME} login):
 
 The server (one per repository):
   ${NAME} serve <git-url> [--port 8788] [--host 127.0.0.1] [--data ./docket-data] [--every 5]
-      the git token goes in DOCKET_GIT_TOKEN, never in the URL
+      the git token goes in DOCKET_GIT_TOKEN, never in the URL; or run as a GitHub App:
+      DOCKET_GITHUB_APP_ID and DOCKET_GITHUB_APP_PRIVATE_KEY_FILE (installation tokens, renewed automatically)
   ${NAME} token add <name> --agent|--human|--owner [--paths 'src/**'] [--max-lines 400]
   ${NAME} token owner <name> [--off]   an owner is a human who may approve their own work (recorded as such)
   ${NAME} token ls
