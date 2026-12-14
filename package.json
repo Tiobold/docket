@@ -22,7 +22,8 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test --test-concurrency=1 test/*.test.js"
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "prepublishOnly": "node -e \"const {execSync:x}=require('child_process');const o=c=>x(c,{encoding:'utf8'}).trim();if(o('git status --porcelain'))throw new Error('commit your changes first: npm records the commit it publishes from, and the release tag goes on it');x('git fetch -q origin main');if(o('git rev-parse HEAD')!==o('git rev-parse FETCH_HEAD'))throw new Error('publish from main as pushed to GitHub (git pull, or push your commits first)')\""
   },
   "keywords": [
     "git",

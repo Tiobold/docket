@@ -334,6 +334,13 @@ All under `/v1/`, with `Authorization: Bearer <token>`, JSON in and out.
 
 The Docker image also has `python3` and PyYAML, which many repositories' check scripts expect. Requires Node 20+ and git 2.38+ (`git merge-tree --write-tree`). No npm dependencies.
 
+## Releases
+
+Each version on npm has a git tag `v<version>` on the exact commit it was published from (npm records that commit).
+`.github/workflows/tag-releases.yml` creates the tags: hourly, after pushes to main, or by hand from the Actions tab.
+`npm publish` refuses to run from uncommitted changes or from a main that is not the one on GitHub, so the commit it
+records is always one the tag can point to.
+
 ## License
 
 MIT

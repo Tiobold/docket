@@ -1,0 +1,28 @@
+name: Tag npm releases
+# Publishing happens by hand with npm publish; this makes sure every published version has a git tag v<version> on the
+# exact commit it was published from. Hourly, after pushes to main, or on demand.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: tag-releases
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Tag published versions
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          scripts/tag-releases.sh
+          git push origin --tags
