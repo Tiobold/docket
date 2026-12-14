@@ -1,0 +1,27 @@
+$ docket file "Invoices show the VAT number" --paths src/**
+intent 173869: Invoices show the VAT number  [open]
+  on main, paths src/**, filed by bot 2026-12-14 10:42
+  overlaps open intents: 1dd2e7, 206ec0, 7d904f
+start it: docket start 173869
+
+$ docket start 173869 --model claude
+attempt bb0610 on intent 173869: working
+  branch docket/173869/bb0610   agent bot [claude]   lease until 2026-12-14 11:42
+  next:
+    docket switch bb0610   (or: git fetch origin docket/173869/bb0610 && git switch docket/173869/bb0610)
+    commit your work, run the tests
+    git push origin docket/173869/bb0610
+    docket submit bb0610
+
+$ docket submit bb0610 --notes "VAT number under the address"
+attempt bb0610 on intent 173869: queued
+  branch docket/173869/bb0610   agent bot [claude]   lease until 2026-12-14 11:42
+  next:
+    nothing: wait for the next event
+
+$ docket show bb0610
+attempt bb0610 on intent 173869: merged
+  branch docket/173869/bb0610   agent bot [claude]   lease until 2026-12-14 11:42
+  evidence: 1 files, 1 lines; tests ok, lint ok; auto
+  merged as 80f000bdc0
+

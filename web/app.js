@@ -84,6 +84,8 @@ async function loginView(error) {
 }
 
 /** What Docket is, for someone who lands on the sign-in page without knowing. */
+const count = (n, word) => n == null ? `? ${word}s` : `${n} ${word}${n === 1 ? '' : 's'}`;
+
 function about(repo) {
   const step = (title, text) => h('li', {}, h('strong', {}, title), ' ', text);
   return h('section.about', {},
@@ -172,7 +174,7 @@ async function inboxView() {
     const own = a.agent === me.name;
     return h('a.card.link', { href: `#/attempt/${a.id}` },
       h('div.row', {}, h('span.title', {}, a.title ?? `intent ${a.intent}`), pill(a.status)),
-      h('div.meta', {}, `${a.agent}${a.model ? ` · ${a.model}` : ''} · ${a.files ?? '?'} files, ${a.lines ?? '?'} lines · `, h('span.id', {}, a.id)),
+      h('div.meta', {}, `${a.agent}${a.model ? ` · ${a.model}` : ''} · ${count(a.files, 'file')}, ${count(a.lines, 'line')} · `, h('span.id', {}, a.id)),
       a.because?.length ? h('p.why', {}, 'Needs a person: ', a.because.slice(0, 3).join(', ')) : null,
       own ? h('p.note', {}, me.owner ? 'Yours: as owner you can approve it yourself.' : 'Yours: someone else has to approve it.') : null,
     );
@@ -242,7 +244,7 @@ async function attemptView(id) {
   const facts = h('dl.facts', {},
     h('dt', {}, 'Agent'), h('dd', {}, `${a.agent}${a.model ? ` (${a.model})` : ''}`),
     h('dt', {}, 'Branch'), h('dd', {}, h('span.id', {}, a.branch)),
-    e ? [h('dt', {}, 'Change'), h('dd', {}, `${e.fileCount ?? e.files?.length} files, ${e.lines} lines`)] : null,
+    e ? [h('dt', {}, 'Change'), h('dd', {}, `${count(e.fileCount ?? e.files?.length, 'file')}, ${count(e.lines, 'line')}`)] : null,
     e ? [h('dt', {}, 'Merges'), h('dd', {}, e.verdict === 'auto' ? 'on evidence alone' : 'only with a person\'s approval')] : null,
     a.pull ? [h('dt', {}, 'Pull request'), h('dd', {}, a.pull.url ? h('a', { href: a.pull.url, target: '_blank', rel: 'noopener noreferrer' }, `#${a.pull.number}`) : `#${a.pull.number}`)] : null,
     a.approval ? [h('dt', {}, 'Approved by'), h('dd', {}, `${a.approval.by}${a.approval.self ? ' (self, as owner)' : ''}`)] : null,
