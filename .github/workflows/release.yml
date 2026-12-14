@@ -37,6 +37,13 @@ jobs:
         run: |
           npm install -g npm@latest
           npm publish --access public
+      - name: Wait until npm lists it
+        if: steps.v.outputs.new == 'true' && github.event_name != 'schedule'
+        run: |
+          # npm processes a new version for a few minutes before it shows up; the tag needs its recorded commit.
+          v="$(node -p 'require("./package.json").version')"
+          for i in $(seq 1 60); do npm view "@consultingcloud/docket@$v" gitHead 2>/dev/null | grep -q . && exit 0; sleep 10; done
+          echo "::warning::$v is not listed on npm after 10 minutes; the hourly run will tag it"
       - name: Tag published versions
         run: |
           git config user.name "github-actions[bot]"
