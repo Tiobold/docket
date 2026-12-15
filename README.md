@@ -86,7 +86,7 @@ the key file readable by the server's user only (in the Docker image, owned by r
 
 The server also commits as the App: at start it reads the App's slug and its bot user from GitHub and sets the
 repository's committer to `<slug>[bot]` with the bot's noreply address, so GitHub shows the merges as committed by the
-App and links them to it. Each commit's author is the agent that made the change (`docket-<person>-xxxx`). If GitHub
+App and links them to it. Each commit's author is the agent that made the change (`docket-<person>-agent-xxxx`). If GitHub
 cannot be read, the server logs it and keeps the committer it has. To commit as someone else, with or without an App,
 set both `DOCKET_GIT_COMMITTER_NAME` and `DOCKET_GIT_COMMITTER_EMAIL`.
 

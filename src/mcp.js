@@ -99,7 +99,7 @@ export function serveMcp({ version, input = process.stdin, output = process.stdo
   // An agent never works with its person's own token. With DOCKET_TOKEN it uses that (a remote agent: the token was put in
   // its environment's secrets). Otherwise it signs itself in through the person's single sign-on in the browser:
   //   docket mcp --as <name>   one named agent; its token is saved and reused across sessions
-  //   docket mcp               a new agent for this session only (docket-<person>-xxxx), with a token for a day
+  //   docket mcp               a new agent for this session only (docket-<person>-agent-xxxx), with a token for a day
   // If the browser is already signed in, no one has to click anything.
   const lazy = async ({ relogin = false } = {}) => {
     if (client && !relogin) return client;

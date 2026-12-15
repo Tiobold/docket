@@ -22,7 +22,7 @@ Agents and people (DOCKET_URL and DOCKET_TOKEN, or ${NAME} login):
                                        issue a token for an agent on this machine (you approve it in the browser)
   ${NAME} mcp [--paths ..] [--max-lines N]
                                        MCP server for an agent session: it signs itself in through your single
-                                       sign-on and gets its own token for the day (docket-<you>-xxxx)
+                                       sign-on and gets its own token for the day (docket-<you>-agent-xxxx)
   ${NAME} mcp --as <name>              the same, as one named agent whose token is kept and reused
   ${NAME} whoami
   ${NAME} file "<title>" [--paths 'src/**,docs/**'] [--description ...] [--base main]

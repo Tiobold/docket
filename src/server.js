@@ -275,7 +275,7 @@ export async function startServer({
       if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new DocketError(400, 'bad port');
       if (!/^[A-Za-z0-9_-]{16,128}$/.test(String(b.state ?? '')) || !/^[A-Za-z0-9_-]{43}$/.test(String(b.challenge ?? ''))) throw new DocketError(400, 'bad sign-in request: run docket login again');
       let grant;
-      if (b.agent === '*') b.agent = `${NAME}-${by.name.slice(0, 48)}-${randomBytes(2).toString('hex')}`; // one agent, one session
+      if (b.agent === '*') b.agent = `${NAME}-${by.name.slice(0, 48)}-agent-${randomBytes(2).toString('hex')}`; // one agent, one session
       if (b.agent) {
         const paths = String(b.paths ?? '').split(',').map((x) => x.trim()).filter(Boolean);
         if (b.agent === by.name) throw new DocketError(400, 'that is your own name: give the agent its own');
