@@ -107,3 +107,40 @@ test('slack: a person is told when something needs them, with a link to the revi
     assert.match(got[1], /:white_check_mark: .* merged into main by bot, approved by ana/);
   } finally { await s.stop(); hook.close(); await t.done().catch(() => {}); }
 });
+
+test('an idle connection stays open longer than a proxy keeps it, so a proxy never reuses one docket has closed', async () => {
+  const { request, Agent } = await import('node:http');
+  const { keepAliveFromEnv } = await import('../src/server.js');
+  assert.equal(keepAliveFromEnv({}), 125);
+  assert.equal(keepAliveFromEnv({ DOCKET_KEEP_ALIVE_SECONDS: '300' }), 300);
+  for (const bad of ['0', '-5', '1.5', 'soon', '3601']) {
+    assert.throws(() => keepAliveFromEnv({ DOCKET_KEEP_ALIVE_SECONDS: bad }), /DOCKET_KEEP_ALIVE_SECONDS/);
+  }
+
+  // Whether the server has closed the connection it answered on after waitMs idle.
+  const closedAfter = async (url, waitMs) => {
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    let socket;
+    await new Promise((ok, fail) => {
+      const req = request(`${url}/healthz`, { agent }, (res) => { res.resume(); res.on('end', ok); });
+      req.on('socket', (s) => { socket = s; });
+      req.on('error', fail);
+      req.end();
+    });
+    let closed = false;
+    socket.once('close', () => { closed = true; });
+    await new Promise((r) => setTimeout(r, waitMs));
+    agent.destroy();
+    return closed;
+  };
+
+  const t = await setup();
+  try {
+    assert.equal(await closedAfter(t.server.url, 5500), false, "open past Node's default of 5 seconds");
+  } finally { await t.server.stop(); await t.done().catch(() => {}); }
+
+  const short = await setup({ server: { keepAliveSeconds: 1 } });
+  try {
+    assert.equal(await closedAfter(short.server.url, 2500), true, 'DOCKET_KEEP_ALIVE_SECONDS shortens it');
+  } finally { await short.server.stop(); await short.done().catch(() => {}); }
+});
