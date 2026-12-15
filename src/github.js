@@ -3,8 +3,9 @@ import { run } from './git.js';
 // Waiting for GitHub Actions (or anything else that reports check runs or commit statuses to GitHub) on one commit.
 // docket pushes the merge result to docket/ci/<attempt> and, by default, opens a pull request from it into the base, so
 // the repository's existing pull_request workflows run unchanged. It watches the commit until the required checks
-// finish, then closes the pull request (docket merges by pushing, never through it). With "trigger": "push" it only
-// pushes the branch, for workflows that run on push.
+// finish, then closes the pull request (docket merges by pushing, never through it). With "keepPullForApproval" a pull
+// request whose attempt then waits for a person stays open until the attempt leaves the wait. With "trigger": "push" it
+// only pushes the branch, for workflows that run on push.
 //
 // The token is the server's DOCKET_GIT_TOKEN. A fine-grained token needs, besides Contents read and write:
 // Pull requests read and write (for the default trigger), Checks read-only and Commit statuses read-only.
@@ -54,7 +55,9 @@ export async function openCiPull({ repo, branch, base, title, body, draft = true
   }
 }
 
-export async function closeCiPull({ repo, number }) {
+/** Close a CI pull request, first saying why when there is a `comment`. Best effort: it never throws. */
+export async function closeCiPull({ repo, number, comment = null }) {
+  if (comment) try { await api(`/repos/${repo}/issues/${number}/comments`, { method: 'POST', body: { body: comment } }); } catch { /* best effort */ }
   try { await api(`/repos/${repo}/pulls/${number}`, { method: 'PATCH', body: { state: 'closed' } }); } catch { /* best effort */ }
 }
 

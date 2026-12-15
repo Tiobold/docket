@@ -343,7 +343,7 @@ export async function startServer({
     }
     if (GET && path === '/v1/log') return send(res, 200, { log: engine.log.read(Math.min(Number(q.get('limit') ?? 50), 500)).map((e) => ({ ...e, text: describe(e) })) });
     if (GET && path === '/v1/queue') {
-      const titled = (a) => ({ ...brief(a), title: engine.intent(a.intent)?.title ?? null, lines: a.evidence?.lines ?? null, files: a.evidence?.fileCount ?? null, because: a.evidence?.because ?? [], approvalSelf: by.owner && a.agent === by.name });
+      const titled = (a) => ({ ...brief(a), title: engine.intent(a.intent)?.title ?? null, lines: a.evidence?.lines ?? null, files: a.evidence?.fileCount ?? null, because: a.evidence?.because ?? [], approvalSelf: by.owner && a.agent === by.name, ciPull: a.ciPull ?? null });
       return send(res, 200, { queue: engine.attempts({ status: ['queued', 'verifying', 'landing'] }).map(titled), waiting: engine.attempts({ status: 'awaiting-approval' }).map(titled), busy });
     }
     throw new DocketError(404, 'no such endpoint');
@@ -396,8 +396,8 @@ export async function startServer({
   return {
     url: local,
     engine,
-    drain: async () => { while (busy) await new Promise((r) => setTimeout(r, 10)); await work(); },
-    stop: () => new Promise((ok) => { stopped = true; clearTimeout(timer); clearInterval(renew); server.close(() => ok()); server.closeAllConnections?.(); }),
+    drain: async () => { while (busy) await new Promise((r) => setTimeout(r, 10)); await work(); await engine.settle(); },
+    stop: () => new Promise((ok) => { stopped = true; clearTimeout(timer); clearInterval(renew); server.close(() => engine.settle().then(ok)); server.closeAllConnections?.(); }),
   };
 }
 

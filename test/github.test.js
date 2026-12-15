@@ -20,13 +20,18 @@ before(async () => {
       const b = JSON.parse(body);
       if (b.draft && gh.noDraft) return json(422, { message: 'Draft pull requests are not supported in this repository.' });
       const sha = spawnSync('git', ['rev-parse', `refs/heads/${b.head}`], { cwd: gh.remote, encoding: 'utf8' }).stdout.trim();
-      const pr = { number: gh.pulls.length + 1, ...b, sha, state: 'open', seen: 0 };
+      const pr = { number: gh.pulls.length + 1, ...b, sha, state: 'open', seen: 0, comments: [] };
       gh.pulls.push(pr);
-      return json(201, { number: pr.number, draft: !!pr.draft });
+      return json(201, { number: pr.number, draft: !!pr.draft, html_url: `https://github.example/o/r/pull/${pr.number}` });
     }
     if (req.method === 'PATCH' && (m = u.pathname.match(/^\/repos\/o\/r\/pulls\/(\d+)$/))) {
-      gh.pulls[Number(m[1]) - 1].state = JSON.parse(body).state;
+      const { state, title, body: text } = JSON.parse(body);
+      Object.assign(gh.pulls[Number(m[1]) - 1], state ? { state } : {}, title ? { title } : {}, text ? { body: text } : {});
       return json(200, {});
+    }
+    if (req.method === 'POST' && (m = u.pathname.match(/^\/repos\/o\/r\/issues\/(\d+)\/comments$/))) {
+      gh.pulls[Number(m[1]) - 1].comments.push(JSON.parse(body).body);
+      return json(201, {});
     }
     if ((m = u.pathname.match(/^\/repos\/o\/r\/commits\/([0-9a-f]+)\/check-runs$/))) {
       gh.polls++;
@@ -199,6 +204,168 @@ test('GitHub CI: the CI pull request carries the intent description, for workflo
   } finally { await t.done(); }
 });
 
+// ---- "keepPullForApproval": the CI pull request stays open while the attempt waits for a person
+
+const KEEP = { ci: { keepPullForApproval: true } };
+const ciBranches = (t) => t.remoteGit(['branch', '--list', 'docket/ci/*']);
+
+/** An attempt changing secure/** (a "human" rule) that passed CI and now waits, with its pull request kept. */
+async function waiting(t, title = 'Secure change') {
+  const r = await land(t, 'bot', { 'secure/keys.txt': 'rotated\n' }, title);
+  assert.equal(r.s.status, 'awaiting-approval', r.s.reason);
+  return r;
+}
+
+test('keepPullForApproval: an attempt waiting for a person keeps its CI pull request open, on the attempt and in the queue', async () => {
+  const t = await ciSetup(KEEP);
+  try {
+    const c = t.as('bot');
+    const i = await c.file({ title: 'Secure change', description: '## Why\nKeys rotate.' });
+    const a = await c.start(i.id);
+    t.work(a, { 'secure/keys.txt': 'rotated\n' });
+    await c.submit(a.id);
+    await t.server.drain();
+    const s = await c.attempt(a.id);
+    assert.equal(s.status, 'awaiting-approval', s.reason);
+    const pr = gh.pulls[0];
+    assert.equal(pr.state, 'open', 'still open for people to find');
+    assert.equal(ciBranches(t), `docket/ci/${a.id}`, 'and its branch stays');
+    const ciPull = { number: 1, url: 'https://github.example/o/r/pull/1', branch: `docket/ci/${a.id}`, head: pr.sha };
+    assert.deepEqual(s.ciPull, ciPull);
+    assert.equal(t.remoteGit(['rev-parse', `docket/ci/${a.id}`]), pr.sha);
+    const q = await t.as('ana').queue();
+    assert.deepEqual(q.waiting.find((w) => w.id === a.id).ciPull, ciPull);
+    // The pull request says what it is now: waiting, why, how it lands, and not to merge it. The spec stays below.
+    assert.match(pr.title, /^\[docket: waiting for approval\] Secure change/);
+    assert.match(pr.body, /waiting for a person's approval/);
+    assert.match(pr.body, /because of: secure\/keys\.txt/);
+    assert.match(pr.body, /An approval recorded in docket lands it/);
+    assert.match(pr.body, /Do not merge this pull request on GitHub/);
+    assert.match(pr.body, /docket closes this pull request when the attempt stops waiting/);
+    assert.match(pr.body, /\n---\n\n## Why\nKeys rotate\.$/);
+    assert.deepEqual(pr.comments, []);
+  } finally { await t.done(); }
+});
+
+test('keepPullForApproval: an approval lands on the same evidence, then closes the pull request naming the commit', async () => {
+  const t = await ciSetup(KEEP);
+  try {
+    const { a } = await waiting(t);
+    await t.as('ana').approve(a.id);
+    await t.server.drain();
+    const done = await t.as('ana').attempt(a.id);
+    assert.equal(done.status, 'merged', done.reason);
+    assert.ok(done.evidence.reusedFrom, 'no second CI run');
+    assert.equal(gh.pulls.length, 1);
+    assert.equal(done.ciPull, null);
+    const pr = gh.pulls[0];
+    assert.equal(pr.state, 'closed');
+    assert.equal(done.mergeCommit, t.remoteGit(['rev-parse', 'main']), 'the base was updated first');
+    assert.deepEqual(pr.comments, [`Approved by ana; landed on main as ${done.mergeCommit}. docket pushed its own commit, so this pull request is closed, not merged.`]);
+    assert.equal(ciBranches(t), '');
+  } finally { await t.done(); }
+});
+
+test('keepPullForApproval: no person needed, or failing checks: closed and deleted as without it', async () => {
+  const t = await ciSetup(KEEP);
+  try {
+    const { s } = await land(t, 'bot', { 'src/app.txt': 'auto\n' }, 'Auto');
+    assert.equal(s.status, 'merged', s.reason);
+    assert.equal(gh.pulls[0].state, 'closed');
+    assert.deepEqual(gh.pulls[0].comments, []);
+    assert.ok(!s.ciPull);
+    assert.equal(ciBranches(t), '');
+    const { s: f } = await land(t, 'bot', { 'secure/keys.txt': 'x\n', CI_FAIL: '1\n' }, 'Fails');
+    assert.equal(f.status, 'failed');
+    assert.equal(gh.pulls[1].state, 'closed');
+    assert.ok(!f.ciPull);
+    assert.equal(ciBranches(t), '');
+  } finally { await t.done(); }
+});
+
+test('keepPullForApproval off (the default): a waiting attempt\'s CI pull request is closed as before', async () => {
+  const t = await ciSetup();
+  try {
+    const { s } = await land(t, 'bot', { 'secure/keys.txt': 'off\n' });
+    assert.equal(s.status, 'awaiting-approval');
+    assert.equal(gh.pulls[0].state, 'closed');
+    assert.match(gh.pulls[0].title, /^\[docket ci\]/);
+    assert.ok(!s.ciPull);
+    assert.equal(ciBranches(t), '');
+    assert.equal((await t.as('ana').queue()).waiting[0].ciPull, null);
+  } finally { await t.done(); }
+});
+
+test('keepPullForApproval: rejecting or abandoning closes the pull request and says why', async () => {
+  const t = await ciSetup(KEEP);
+  try {
+    const { a } = await waiting(t, 'One');
+    await t.as('ana').reject(a.id, { reason: 'too risky' });
+    await t.server.drain();
+    assert.equal(gh.pulls[0].state, 'closed');
+    assert.deepEqual(gh.pulls[0].comments, ['Rejected by ana: too risky.']);
+    assert.equal((await t.as('ana').attempt(a.id)).ciPull, null);
+    const { a: b } = await waiting(t, 'Two');
+    await t.as('bot').abandon(b.id, { reason: 'wrong approach' });
+    await t.server.drain();
+    assert.equal(gh.pulls[1].state, 'closed');
+    assert.deepEqual(gh.pulls[1].comments, ['Abandoned by bot: wrong approach.']);
+    assert.equal(ciBranches(t), '');
+  } finally { await t.done(); }
+});
+
+test('keepPullForApproval: another attempt merging supersedes it, and the pull request says which', async () => {
+  const t = await ciSetup(KEEP);
+  try {
+    const { c, i, a } = await waiting(t);
+    const b = await c.start(i.id);
+    t.work(b, { 'src/app.txt': 'other way\n' });
+    await c.submit(b.id);
+    await t.server.drain();
+    assert.equal((await c.attempt(b.id)).status, 'merged');
+    assert.equal((await c.attempt(a.id)).status, 'superseded');
+    assert.equal(gh.pulls[0].state, 'closed');
+    assert.deepEqual(gh.pulls[0].comments, [`Superseded: attempt ${b.id} merged first.`]);
+    assert.equal(ciBranches(t), '');
+  } finally { await t.done(); }
+});
+
+test('keepPullForApproval: a newer push closes the old pull request, and the new check keeps its own', async () => {
+  const t = await ciSetup(KEEP);
+  try {
+    const { c, a } = await waiting(t);
+    t.work(a, { 'secure/keys.txt': 'rotated again\n' });
+    await c.submit(a.id);
+    await t.server.drain();
+    const s = await c.attempt(a.id);
+    assert.equal(s.status, 'awaiting-approval', s.reason);
+    assert.equal(gh.pulls.length, 2);
+    assert.equal(gh.pulls[0].state, 'closed');
+    assert.deepEqual(gh.pulls[0].comments, ['A newer push replaced this; a new check runs.']);
+    assert.equal(gh.pulls[1].state, 'open');
+    assert.equal(s.ciPull.number, 2);
+    assert.equal(s.ciPull.head, gh.pulls[1].sha);
+    assert.equal(ciBranches(t), `docket/ci/${a.id}`);
+  } finally { await t.done(); }
+});
+
+test('keepPullForApproval: when the base moved before an approved attempt lands, CI runs again and the old pull request says so', async () => {
+  const t = await ciSetup(KEEP);
+  try {
+    const { a } = await waiting(t);
+    const { s: other } = await land(t, 'bot2', { 'docs/readme.txt': 'moved\n' }, 'Move main');
+    assert.equal(other.status, 'merged');
+    await t.as('ana').approve(a.id);
+    await t.server.drain();
+    const done = await t.as('ana').attempt(a.id);
+    assert.equal(done.status, 'merged', done.reason);
+    assert.ok(!done.evidence.reusedFrom, 'a new merge result needs new evidence');
+    assert.deepEqual(gh.pulls[0].comments, ['The change or its base moved since this check: docket runs a new one on the new merge result.']);
+    assert.ok(gh.pulls.every((p) => p.state === 'closed'));
+    assert.equal(ciBranches(t), '');
+  } finally { await t.done(); }
+});
+
 test('policy: intents is validated', async () => {
   const { parsePolicy, intentProblems } = await import('../src/policy.js');
   assert.equal(parsePolicy('{}').intents, null);
@@ -217,9 +384,12 @@ test('policy: ci is validated', async () => {
   assert.throws(() => parsePolicy('{"ci":{"github":[]}}'), /ci is/);
   assert.throws(() => parsePolicy('{"ci":{"github":["t"],"trigger":"tag"}}'), /trigger/);
   const p = parsePolicy('{"ci":{"github":"*"}}');
-  assert.deepEqual(p.ci, { github: '*', trigger: 'pull_request', timeoutSec: 1800, draft: true, skipped: 'pass', mustRun: {} });
+  assert.deepEqual(p.ci, { github: '*', trigger: 'pull_request', timeoutSec: 1800, draft: true, skipped: 'pass', mustRun: {}, keepPullForApproval: false });
   assert.throws(() => parsePolicy('{"ci":{"github":["t"],"draft":"no"}}'), /ci.draft/);
   assert.throws(() => parsePolicy('{"ci":{"github":["t"],"skipped":"ignore"}}'), /ci.skipped/);
-  assert.deepEqual(parsePolicy('{"ci":{"github":["t"],"draft":false,"skipped":"fail"}}').ci, { github: ['t'], trigger: 'pull_request', timeoutSec: 1800, draft: false, skipped: 'fail', mustRun: {} });
+  assert.deepEqual(parsePolicy('{"ci":{"github":["t"],"draft":false,"skipped":"fail"}}').ci, { github: ['t'], trigger: 'pull_request', timeoutSec: 1800, draft: false, skipped: 'fail', mustRun: {}, keepPullForApproval: false });
+  assert.equal(parsePolicy('{"ci":{"github":["t"],"keepPullForApproval":true}}').ci.keepPullForApproval, true);
+  assert.throws(() => parsePolicy('{"ci":{"github":["t"],"keepPullForApproval":"yes"}}'), /ci.keepPullForApproval is true or false/);
+  assert.throws(() => parsePolicy('{"ci":{"github":["t"],"trigger":"push","keepPullForApproval":true}}'), /needs "trigger": "pull_request"/);
   assert.equal(verdict(['src/a.js'], p).mode, 'auto', 'GitHub CI alone counts as evidence');
 });

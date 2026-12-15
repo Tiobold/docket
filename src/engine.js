@@ -26,6 +26,9 @@ const ARCHIVE = `${REFS}archive/`;
 export const ACTIVE = ['working', 'queued', 'verifying', 'awaiting-approval', 'landing', 'conflict', 'failed'];
 const SUBMITTABLE = ['working', 'conflict', 'failed', 'awaiting-approval'];
 const IN_FLIGHT = ['queued', 'verifying', 'landing'];
+// A CI pull request kept open for people ("keepPullForApproval") lasts while the attempt waits for them, and through the
+// queue run an approval starts. Any other status closes it.
+const HOLDS_CI_PULL = ['awaiting-approval', 'queued', 'verifying'];
 
 export class DocketError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -53,6 +56,13 @@ export class Engine {
     this.store = new Store(cwd, remote);
     this.log = new OpLog(cwd, remote);
     this.onEvent = onEvent;
+  }
+
+  #closing = new Map(); // attempt id -> the promise closing its kept CI pull request
+
+  /** Wait until every kept CI pull request being closed is closed (tests, shutdown). */
+  async settle() {
+    while (this.#closing.size) await Promise.all([...this.#closing.values()]);
   }
 
   emit(type, data) {
@@ -168,10 +178,32 @@ export class Engine {
     return attempt;
   }
 
-  #set(attempt, status, extra = {}) {
-    const next = { ...attempt, ...extra, status, history: [...attempt.history, { status, at: this.now() }].slice(-50) };
+  #set(attempt, status, extra = {}, ciNote = null) {
+    let next = { ...attempt, ...extra, status, history: [...attempt.history, { status, at: this.now() }].slice(-50) };
+    if (next.ciPull && !HOLDS_CI_PULL.includes(status)) {
+      this.#dropCiPull(next, ciNote ?? leftTheWait(next));
+      next = { ...next, ciPull: null };
+    }
     this.store.put(ATTEMPT + attempt.id, next);
     return next;
+  }
+
+  /**
+   * Close a kept CI pull request with a comment saying why, then delete its branch. In the background and best effort:
+   * GitHub being down never holds up a state change. The next CI run of the same attempt waits for it (same branch).
+   */
+  #dropCiPull(a, comment) {
+    const { number, branch } = a.ciPull;
+    const repo = githubRepo(this.cwd, this.remote);
+    const p = (this.#closing.get(a.id) ?? Promise.resolve())
+      .then(async () => {
+        if (repo) await closeCiPull({ repo, number, comment });
+        run(['push', '--quiet', this.remote, '--delete', branch], { cwd: this.cwd });
+      })
+      .catch(() => {})
+      .finally(() => { if (this.#closing.get(a.id) === p) this.#closing.delete(a.id); });
+    this.#closing.set(a.id, p);
+    return p;
   }
 
   #own(attemptId, by) {
@@ -191,7 +223,10 @@ export class Engine {
     if (!head) throw conflict(`${a.branch} is not on the remote: push it first`);
     if (head === a.baseSha) throw conflict(`${a.branch} has no commits yet: push your work first`);
     const keepApproval = a.approval?.headSha === head ? a.approval : null; // new code voids an approval
-    const next = this.#set(a, 'queued', { headSha: head, notes: String(notes).slice(0, 5000), submittedAt: this.now(), approval: keepApproval, conflict: null, reason: null });
+    // New code voids the kept CI pull request too: it shows a merge result that will not land.
+    const stale = a.ciPull && head !== a.headSha;
+    if (stale) this.#dropCiPull(a, 'A newer push replaced this; a new check runs.');
+    const next = this.#set(a, 'queued', { headSha: head, notes: String(notes).slice(0, 5000), submittedAt: this.now(), approval: keepApproval, conflict: null, reason: null, ...(stale ? { ciPull: null } : {}) });
     this.emit('submitted', { intent: a.intent, attempt: a.id, agent: a.agent, head });
     return next;
   }
@@ -241,7 +276,7 @@ export class Engine {
     if (a) {
       if (a.agent !== by.name && by.kind !== 'human') throw forbidden(`attempt ${id} belongs to ${a.agent}`);
       if (!ACTIVE.includes(a.status)) throw conflict(`attempt ${id} is ${a.status}`);
-      const next = this.#finish(a, 'abandoned', { reason });
+      const next = this.#finish(a, 'abandoned', { reason }, `Abandoned by ${by.name}${reason ? `: ${reason}` : ''}.`);
       this.emit('abandoned', { intent: a.intent, attempt: id, by: by.name, reason });
       return next;
     }
@@ -249,7 +284,7 @@ export class Engine {
     if (!i) throw missing(`nothing called ${id}`);
     if (i.by !== by.name && by.kind !== 'human') throw forbidden(`intent ${id} was filed by ${i.by}`);
     if (i.status !== 'open') throw conflict(`intent ${id} is ${i.status}`);
-    for (const x of this.attempts({ intentId: id, status: ACTIVE })) this.#finish(x, 'abandoned', { reason: 'its intent was abandoned' });
+    for (const x of this.attempts({ intentId: id, status: ACTIVE })) this.#finish(x, 'abandoned', { reason: 'its intent was abandoned' }, `Abandoned: ${by.name} abandoned its intent${reason ? ` (${reason})` : ''}.`);
     const next = { ...i, status: 'abandoned', closedAt: this.now(), reason };
     this.store.put(INTENT + id, next);
     this.emit('abandoned', { intent: id, by: by.name, reason });
@@ -257,7 +292,7 @@ export class Engine {
   }
 
   /** End an attempt: keep its tip under refs/docket/archive (recoverable), delete its branch. */
-  #finish(a, status, extra = {}) {
+  #finish(a, status, extra = {}, ciNote = null) {
     const tip = revParse(`refs/heads/${a.branch}`, this.cwd);
     if (tip && tip !== a.baseSha) {
       git(['update-ref', ARCHIVE + a.id, tip], { cwd: this.cwd });
@@ -265,7 +300,7 @@ export class Engine {
     }
     run(['push', '--quiet', this.remote, '--delete', a.branch], { cwd: this.cwd });
     run(['update-ref', '-d', `refs/heads/${a.branch}`], { cwd: this.cwd });
-    return this.#set(a, status, { ...extra, endedAt: this.now() });
+    return this.#set(a, status, { ...extra, endedAt: this.now() }, ciNote);
   }
 
   /**
@@ -394,15 +429,30 @@ export class Engine {
     const prior = a.evidence;
     const reuse = prior?.passed && prior.baseSha === baseSha && prior.head === head && prior.mergeTree === treeSha;
     let checked;
+    let held = null; // a passing CI pull request that may stay open for people: decided once the verdict is known
     if (reuse) {
       checked = { ok: true, results: prior.checks.map((c) => ({ ...c, output: '' })), reused: true };
     } else {
       checked = await runChecks(draft, policy.checks, { cwd: this.cwd, base: baseSha, baseName: intent.base, env: { DOCKET_INTENT: intent.id, DOCKET_ATTEMPT: a.id, DOCKET_BASE: intent.base, DOCKET_INTENT_TITLE: intent.title, DOCKET_INTENT_DESCRIPTION: intent.description ?? '' } });
       if (checked.ok && policy.ci) {
         const ci = await this.#githubCi({ a, intent, draft, policy, head, files });
+        held = ci.held ?? null;
         checked = { ok: ci.ok, results: [...checked.results, ...ci.results] };
       }
     }
+    try {
+      return await this.#conclude({ a, intent, policy, head, baseSha, treeSha, files, lines, v, needsHuman, approvers, checked, prior, held, author, trailers });
+    } finally {
+      // Kept only for an attempt now waiting for a person; in every other case closed and deleted, as without the option.
+      if (held && !held.kept) {
+        await closeCiPull({ repo: held.repo, number: held.number });
+        run(['push', '--quiet', this.remote, '--delete', held.branch], { cwd: this.cwd });
+      }
+    }
+  }
+
+  /** The rest of a judgement, once the checks are in: record the evidence, then fail, wait for a person, or merge. */
+  async #conclude({ a, intent, policy, head, baseSha, treeSha, files, lines, v, needsHuman, approvers, checked, prior, held, author, trailers }) {
     const now = this.attempt(a.id);
     if (!now || now.status !== 'verifying' || now.headSha !== head) return this.emit('discarded', { intent: a.intent, attempt: a.id, reason: 'the attempt changed while its checks ran' });
     a = now;
@@ -419,8 +469,16 @@ export class Engine {
     // An approval counts for the head it was given on, and only while its approver still satisfies the base's rules.
     const approved = a.approval && a.approval.headSha === head && !missingApprovals(a.approval.who ?? { name: a.approval.by }, approvers).length;
     if (needsHuman && !approved) {
-      this.#set(a, 'awaiting-approval', { evidence });
-      return this.emit('awaiting-approval', { intent: a.intent, attempt: a.id, agent: a.agent, because: v.because.slice(0, 5) });
+      if (!held) {
+        this.#set(a, 'awaiting-approval', { evidence });
+        return this.emit('awaiting-approval', { intent: a.intent, attempt: a.id, agent: a.agent, because: v.because.slice(0, 5) });
+      }
+      // "keepPullForApproval": the CI pull request stays open so people find the change where they already work.
+      held.kept = true;
+      const ciPull = { number: held.number, url: held.url, branch: held.branch, head: held.head };
+      this.#set(a, 'awaiting-approval', { evidence, ciPull });
+      await updatePullBody({ repo: held.repo, number: held.number, title: `[docket: waiting for approval] ${intent.title}`, body: waitingBody({ a, intent, evidence }) }).catch(() => {});
+      return this.emit('awaiting-approval', { intent: a.intent, attempt: a.id, agent: a.agent, because: v.because.slice(0, 5), pull: ciPull.number, url: ciPull.url });
     }
 
     if (policy.land === 'github-merge-queue') return this.#land({ a, intent, evidence, trailers });
@@ -442,7 +500,7 @@ export class Engine {
       return this.emit('failed', { intent: a.intent, attempt: a.id, agent: a.agent, reason });
     }
     git(['update-ref', `refs/heads/${intent.base}`, final], { cwd: this.cwd });
-    this.#finish(a, 'merged', { evidence, mergeCommit: final });
+    this.#finish(a, 'merged', { evidence, mergeCommit: final }, a.ciPull ? `${approvedBy(a) ?? 'Merged'}; landed on ${intent.base} as ${final}. docket pushed its own commit, so this pull request is closed, not merged.` : null);
     for (const other of this.attempts({ intentId: intent.id, status: ACTIVE })) this.#finish(other, 'superseded', { reason: `attempt ${a.id} merged first` });
     this.store.put(INTENT + intent.id, { ...intent, status: 'merged', closedAt: this.now(), mergedAttempt: a.id, mergeCommit: final, preBase: baseSha });
     return this.emit('merged', { intent: intent.id, attempt: a.id, agent: a.agent, base: intent.base, commit: final, approvedBy: a.approval?.by ?? null, selfApproved: !!a.approval?.self, approvedVia: a.approval?.via ?? null });
@@ -456,9 +514,17 @@ export class Engine {
     const repo = githubRepo(this.cwd, this.remote);
     if (!repo) return { ok: false, results: [{ name: 'github', code: 1, timedOut: false, ms: 0, output: 'docket.json asks for GitHub CI, but the remote is not on github.com (set DOCKET_GITHUB_REPO=owner/name)' }] };
     const branch = `${BRANCH_PREFIX}ci/${a.id}`;
+    // A pull request kept from an earlier run (the base moved after an approval) shows a merge result that is gone.
+    const before = this.attempt(a.id);
+    if (before?.ciPull) {
+      this.#dropCiPull(before, 'The change or its base moved since this check: docket runs a new one on the new merge result.');
+      this.store.put(ATTEMPT + a.id, { ...before, ciPull: null });
+    }
+    await this.#closing.get(a.id); // the branch name is the same: let a close in flight delete it first
     const pushed = run(['push', '--quiet', '--force', this.remote, `${draft}:refs/heads/${branch}`], { cwd: this.cwd });
     if (!pushed.ok) throw new Error(`could not push ${branch} for CI: ${pushed.err.split('\n').pop()}`);
     let pull = null;
+    let held = null;
     try {
       if (policy.ci.trigger === 'pull_request') {
         pull = await openCiPull({
@@ -469,13 +535,18 @@ export class Engine {
         });
       }
       const stillWanted = () => { const now = this.attempt(a.id); return now?.status === 'verifying' && now.headSha === head; };
-      return await waitForGithub({ repo, sha: draft, required: policy.ci.github, timeoutSec: policy.ci.timeoutSec, stillWanted, skipped: policy.ci.skipped, draftPull: !!pull?.draft, mustRun: mustRunFor(files, policy) });
+      const result = await waitForGithub({ repo, sha: draft, required: policy.ci.github, timeoutSec: policy.ci.timeoutSec, stillWanted, skipped: policy.ci.skipped, draftPull: !!pull?.draft, mustRun: mustRunFor(files, policy) });
+      // Passed, and the pull request may stay open for people: the caller decides once it knows the verdict.
+      if (result.ok && pull && policy.ci.keepPullForApproval) held = { repo, number: pull.number, url: pull.html_url ?? null, branch, head: draft };
+      return { ...result, held };
     } catch (e) {
       // A missing permission or a GitHub error is the attempt's answer, not a reason to retry forever.
       return { ok: false, results: [{ name: 'github', code: 1, timedOut: false, ms: 0, output: e.message }] };
     } finally {
-      if (pull) await closeCiPull({ repo, number: pull.number });
-      run(['push', '--quiet', this.remote, '--delete', branch], { cwd: this.cwd });
+      if (!held) {
+        if (pull) await closeCiPull({ repo, number: pull.number });
+        run(['push', '--quiet', this.remote, '--delete', branch], { cwd: this.cwd });
+      }
     }
   }
 
@@ -588,3 +659,34 @@ export class Engine {
 
 const title = (s) => s[0].toUpperCase() + s.slice(1);
 const title_ = title;
+
+const approvedBy = (a) => (a.approval ? `Approved by ${a.approval.by}${a.approval.via ? ` through ${a.approval.via}` : ''}` : null);
+
+/** Why a kept CI pull request is closed, for the comment docket leaves on it. */
+function leftTheWait(a) {
+  switch (a.status) {
+    case 'merged': return `${approvedBy(a) ?? 'Merged'}; landed as ${a.mergeCommit}. docket pushed its own commit, so this pull request is closed, not merged.`;
+    case 'landing': return `${approvedBy(a) ?? 'Ready'}; handed to GitHub's merge queue as #${a.pull?.number}.`;
+    case 'rejected': return /^rejected/i.test(a.reason ?? '') ? `${title(a.reason)}.` : `Rejected: ${a.reason ?? 'no reason given'}.`;
+    case 'superseded': return `Superseded: ${a.reason}.`;
+    case 'abandoned': return `Abandoned${a.reason ? `: ${a.reason}` : ''}.`;
+    case 'expired': return `Expired: ${a.reason}.`;
+    case 'conflict': return 'The base moved and this change now conflicts with it: the agent redoes it, and a new check runs.';
+    default: return `No longer waiting for approval: ${a.reason ?? a.status}.`;
+  }
+}
+
+/** The body of a CI pull request kept open while its attempt waits for a person. */
+function waitingBody({ a, intent, evidence }) {
+  const list = (xs, n = 5) => `${xs.slice(0, n).join(', ')}${xs.length > n ? ` and ${xs.length - n} more` : ''}`;
+  const who = (evidence.approvers ?? []).map((x) => `${list(x.files, 3)} need${x.fileCount === 1 ? 's' : ''} one of ${x.approvers.join(', ')}`);
+  return [
+    `docket checked attempt ${a.id} of intent ${intent.id} (by ${a.agent}): this is the merge result onto ${intent.base}, and its checks passed.`,
+    '',
+    `**It is waiting for a person's approval.** docket.json asks for one because of: ${list(evidence.because)}.${who.length ? ` Who may approve: ${who.join('; ')}.` : ''}`,
+    '',
+    'An approval recorded in docket lands it: on docket\'s page, with `docket approve`, or through an agent allowed to approve for people.',
+    `Do not merge this pull request on GitHub: docket pushes its own commit to ${intent.base}. docket closes this pull request when the attempt stops waiting.`,
+    ...(intent.description ? ['', '---', '', intent.description] : []),
+  ].join('\n');
+}

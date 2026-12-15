@@ -195,6 +195,20 @@ for the rest.
 Here a change under `force-app/` fails if `validate` reports skipped (or never reports at all, under `"*"`), and a
 docs-only change still merges when it skips.
 
+`"keepPullForApproval": true` (off by default, `"trigger": "pull_request"` only) keeps the CI pull request open when
+the checks passed and the attempt waits for a person, so people find and read the change where they already work. Its
+title and body then say that it waits for a person's approval and why (the paths that need one, and who may approve
+them), that an approval recorded in docket lands it, and that it must not be merged on GitHub. The attempt carries it
+as `ciPull: { number, url, branch, head }` (`head` is the merge result), in `GET /v1/attempts/<id>` and in the
+queue's `waiting` list. When the attempt stops waiting, docket comments why (approved and landed as which commit,
+rejected, abandoned, superseded, a newer push) and closes it, and deletes `docket/ci/<attempt>`.
+
+The pull request is only there to be seen. docket does not read reviews on it: approving still happens in docket, on
+its page, with `docket approve`, or through an agent granted `approve-for` that carries a person's approval from
+wherever they gave it (a GitHub review, a chat tool). An approval merges on the evidence already gathered, so CI does
+not run again. Never merge that pull request on GitHub: docket lands the change by pushing its own commit to the base,
+which is why the pull request ends closed, not merged.
+
 Local `checks` still run first when there are any; GitHub CI alone counts as evidence. Because GitHub runs the
 workflow files of the commit it is given, a change to `.github/**` always needs a person when `ci` is set. Evidence
 is not gathered twice: an approval after a passing run merges without running CI again.
