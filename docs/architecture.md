@@ -67,7 +67,7 @@ sequenceDiagram
   D-->>B: redirect to 127.0.0.1:port/callback?code
   B->>A: one-time code
   A->>D: POST /v1/cli-auth/token with code + PKCE secret
-  D-->>A: agent token, named you-agent-xxxx, good for 1 day
+  D-->>A: agent token, named docket-you-xxxx, good for 1 day
   A->>D: the tool call, with its own token
 ```
 

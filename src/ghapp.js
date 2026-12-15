@@ -10,6 +10,9 @@ import { readFileSync } from 'node:fs';
 // DOCKET_GITHUB_APP_ID              the App's ID or client ID
 // DOCKET_GITHUB_APP_PRIVATE_KEY_FILE  path to the App's private key (PEM). Keep it readable by the server's user only.
 // DOCKET_GITHUB_APP_PERMISSIONS     optional, e.g. "contents:write,pull_requests:write,checks:read,statuses:read"
+//
+// The server also commits as the App: see appIdentity. DOCKET_GIT_COMMITTER_NAME and DOCKET_GIT_COMMITTER_EMAIL, both
+// set, override that identity, with or without an App.
 
 export const DEFAULT_PERMISSIONS = { contents: 'write', pull_requests: 'write', checks: 'read', statuses: 'read' };
 const RENEW_BEFORE_MS = 15 * 60 * 1000;
@@ -55,7 +58,7 @@ async function call(path, { method = 'GET', jwt, body }) {
   const res = await fetch(base + path, {
     method,
     body: body ? JSON.stringify(body) : undefined,
-    headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'docket', Authorization: `Bearer ${jwt}` },
+    headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(jwt ? { Authorization: `Bearer ${jwt}` } : {}), Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'docket' },
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
@@ -97,4 +100,15 @@ export function githubApp({ appId, key, permissions = DEFAULT_PERMISSIONS, repo,
     },
     expiresAt: () => current?.expiresAt ?? null,
   };
+}
+
+/**
+ * The git identity GitHub shows as the App itself: `<slug>[bot]` with the bot user's noreply address, so the commits the
+ * server makes read "committed by <slug>[bot]" and link to the App rather than to an unknown "docket server".
+ */
+export async function appIdentity({ appId, key, now = Date.now() }) {
+  const { slug } = await call('/app', { jwt: appJwt({ appId, key, now }) });
+  const login = `${slug}[bot]`;
+  const { id } = await call(`/users/${encodeURIComponent(login)}`, {});
+  return { name: login, email: `${id}+${login}@users.noreply.github.com` };
 }

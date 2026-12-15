@@ -11,7 +11,7 @@ import { Oidc, oidcConfigFromEnv, matches } from './oidc.js';
 import { missingApprovals } from './policy.js';
 import { findPerson, recordSignIn } from './people.js';
 import { NAME } from './name.js';
-import { appConfigFromEnv, githubApp } from './ghapp.js';
+import { appConfigFromEnv, appIdentity, githubApp } from './ghapp.js';
 import { githubRepo } from './github.js';
 
 // docket serve: one process per repository, on any machine that can push to it. It keeps a bare mirror, owns all docket
@@ -69,6 +69,23 @@ async function bodyOf(req) {
 
 const ID = /^[0-9a-f]{6}$/;
 
+/**
+ * Who the server's own commits name as committer: DOCKET_GIT_COMMITTER_NAME and _EMAIL when both are set, else the
+ * GitHub App's bot identity, else whatever the repository already has. Set on every start, so a data directory made
+ * before the App keeps no stale "docket server". A failed lookup is logged and changes nothing.
+ */
+async function setCommitter({ cwd, app, now, log, env = process.env }) {
+  let who = null;
+  if (env.DOCKET_GIT_COMMITTER_NAME && env.DOCKET_GIT_COMMITTER_EMAIL) who = { name: env.DOCKET_GIT_COMMITTER_NAME, email: env.DOCKET_GIT_COMMITTER_EMAIL };
+  else if (env.DOCKET_GIT_COMMITTER_NAME || env.DOCKET_GIT_COMMITTER_EMAIL) throw new Error('set both DOCKET_GIT_COMMITTER_NAME and DOCKET_GIT_COMMITTER_EMAIL, or neither');
+  else if (app) {
+    try { who = await appIdentity({ ...app, now: now() }); } catch (e) { log(`github app: could not read its identity, commits keep the configured committer (${e.message})`); }
+  }
+  if (!who) return;
+  git(['config', 'user.name', who.name], { cwd });
+  git(['config', 'user.email', who.email], { cwd });
+}
+
 /** Start serving. Resolves to { url, engine, stop, drain } (drain: run the queue until it is empty, for tests). */
 export async function startServer({
   dataDir, url, port = 8788, host = '127.0.0.1', everyMs = 5000, now = () => Date.now(), log = () => {},
@@ -87,6 +104,7 @@ export async function startServer({
     }, 60_000);
     renew.unref?.();
   }
+  await setCommitter({ cwd, app, now, log });
   let notify = () => {};
   const engine = new Engine({ cwd, remote: REMOTE, now, onEvent: (e) => { log(describe(e)); notify(e); } });
   notify = makeNotifier({ webhook: slackWebhook, publicUrl, events: notifyEvents, engine, log });
@@ -257,7 +275,7 @@ export async function startServer({
       if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new DocketError(400, 'bad port');
       if (!/^[A-Za-z0-9_-]{16,128}$/.test(String(b.state ?? '')) || !/^[A-Za-z0-9_-]{43}$/.test(String(b.challenge ?? ''))) throw new DocketError(400, 'bad sign-in request: run docket login again');
       let grant;
-      if (b.agent === '*') b.agent = `${by.name.slice(0, 48)}-agent-${randomBytes(2).toString('hex')}`; // one agent, one session
+      if (b.agent === '*') b.agent = `${NAME}-${by.name.slice(0, 48)}-${randomBytes(2).toString('hex')}`; // one agent, one session
       if (b.agent) {
         const paths = String(b.paths ?? '').split(',').map((x) => x.trim()).filter(Boolean);
         if (b.agent === by.name) throw new DocketError(400, 'that is your own name: give the agent its own');
