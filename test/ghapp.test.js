@@ -5,8 +5,9 @@ import { generateKeyPairSync, verify } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { setup } from './helpers.js';
-import { appJwt, appConfigFromEnv, githubApp, parsePermissions, DEFAULT_PERMISSIONS } from '../src/ghapp.js';
+import { appJwt, appConfigFromEnv, appIdentity, githubApp, parsePermissions, DEFAULT_PERMISSIONS } from '../src/ghapp.js';
 
 // A fake GitHub that checks the App's JWT against its public key and hands out installation tokens. The tokens contain
 // SUPERSECRET, so the sandbox check in helpers.js fails if one ever reaches a check.
@@ -15,7 +16,7 @@ const keyDir = mkdtempSync(join(tmpdir(), 'docket-app-'));
 const keyFile = join(keyDir, 'app.pem');
 writeFileSync(keyFile, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
 
-const gh = { minted: [], installed: true, expiresInMs: 3600_000 };
+const gh = { minted: [], installed: true, identity: true, expiresInMs: 3600_000 };
 let server;
 const saved = {};
 before(async () => {
@@ -23,10 +24,12 @@ before(async () => {
     let body = '';
     for await (const c of req) body += c;
     const json = (status, obj) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (req.method === 'GET' && req.url === '/users/my-app%5Bbot%5D') return gh.identity ? json(200, { id: 99, login: 'my-app[bot]' }) : json(404, { message: 'Not Found' });
     const [head, payload, sig] = (req.headers.authorization ?? '').replace(/^Bearer /, '').split('.');
     const ok = sig && verify('sha256', Buffer.from(`${head}.${payload}`), publicKey, Buffer.from(sig, 'base64url'));
     const claims = ok ? JSON.parse(Buffer.from(payload, 'base64url')) : null;
     if (!ok || claims.iss !== '12345' || claims.exp - claims.iat > 600) return json(401, { message: 'A JSON web token could not be decoded' });
+    if (req.method === 'GET' && req.url === '/app') return json(200, { slug: 'my-app' });
     if (req.method === 'GET' && req.url === '/repos/o/r/installation') return gh.installed ? json(200, { id: 77 }) : json(404, { message: 'Not Found' });
     if (req.method === 'POST' && req.url === '/app/installations/77/access_tokens') {
       const b = JSON.parse(body);
@@ -113,8 +116,45 @@ test('a server running as the App gets its token before the first fetch, merges,
     const done = await bot.attempt(a.id);
     assert.equal(done.status, 'merged', done.reason);
     assert.deepEqual(done.evidence.checks.map((c) => [c.name, c.code]), [['tests', 0], ['sandbox', 0]]);
+    assert.equal(t.remoteGit(['log', '-1', '--format=%cn <%ce>', 'main']).trim(), 'my-app[bot] <99+my-app[bot]@users.noreply.github.com>');
   } finally {
     await t.done();
     process.env.DOCKET_GIT_TOKEN = saved.DOCKET_GIT_TOKEN;
   }
 });
+
+test('the App\'s identity is its bot user and noreply address', async () => {
+  assert.deepEqual(await appIdentity({ appId: '12345', key: privateKey }), { name: 'my-app[bot]', email: '99+my-app[bot]@users.noreply.github.com' });
+});
+
+test('a failed identity lookup keeps the configured committer and is logged, and an override wins', async () => {
+  gh.identity = false;
+  delete process.env.DOCKET_GIT_TOKEN;
+  const logs = [];
+  const app = appConfigFromEnv({ DOCKET_GITHUB_APP_ID: '12345', DOCKET_GITHUB_APP_PRIVATE_KEY_FILE: keyFile });
+  const t = await setup({ server: { app, log: (m) => logs.push(m) } });
+  try {
+    assert.ok(logs.some((m) => /could not read its identity/.test(m)));
+    assert.equal(git(t, 'user.name'), 'docket server');
+  } finally {
+    gh.identity = true;
+    await t.done();
+    process.env.DOCKET_GIT_TOKEN = saved.DOCKET_GIT_TOKEN;
+  }
+  process.env.DOCKET_GIT_COMMITTER_NAME = 'Release Bot';
+  process.env.DOCKET_GIT_COMMITTER_EMAIL = 'release@example.invalid';
+  const u = await setup({ server: { app } });
+  try {
+    assert.equal(git(u, 'user.name'), 'Release Bot');
+    assert.equal(git(u, 'user.email'), 'release@example.invalid');
+  } finally {
+    delete process.env.DOCKET_GIT_COMMITTER_NAME;
+    delete process.env.DOCKET_GIT_COMMITTER_EMAIL;
+    await u.done();
+    process.env.DOCKET_GIT_TOKEN = saved.DOCKET_GIT_TOKEN;
+  }
+});
+
+function git(t, key) {
+  return execFileSync('git', ['config', key], { cwd: join(t.dataDir, 'repo.git'), encoding: 'utf8' }).trim();
+}

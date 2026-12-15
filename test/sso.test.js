@@ -200,7 +200,7 @@ test('cli: an agent on this machine gets its own token when its person signs in,
       i2.end();
       await d2;
       const me = JSON.parse(JSON.parse(l2.find((l) => JSON.parse(l).id === 1)).result.content[0].text);
-      assert.match(me.name, /^ana-agent-[0-9a-f]{4}$/);
+      assert.match(me.name, /^docket-ana-[0-9a-f]{4}$/);
       assert.equal(me.kind, 'agent', 'never the person');
       assert.deepEqual(me.paths, ['docs/**']);
       names.push(me.name);

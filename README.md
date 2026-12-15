@@ -84,6 +84,12 @@ installation token limited to the one repository it serves and to **Contents: wr
 App must be installed on the repository with at least those permissions. Checks never see the key or the token: keep
 the key file readable by the server's user only (in the Docker image, owned by root with mode 600).
 
+The server also commits as the App: at start it reads the App's slug and its bot user from GitHub and sets the
+repository's committer to `<slug>[bot]` with the bot's noreply address, so GitHub shows the merges as committed by the
+App and links them to it. Each commit's author is the agent that made the change (`docket-<person>-xxxx`). If GitHub
+cannot be read, the server logs it and keeps the committer it has. To commit as someone else, with or without an App,
+set both `DOCKET_GIT_COMMITTER_NAME` and `DOCKET_GIT_COMMITTER_EMAIL`.
+
 If `main` is protected, the App, not a person, is what you add as a bypass actor. Every holder of a key of that App
 can then push to `main`, so give the server a key of its own, and prefer an App used by nothing else.
 
@@ -300,7 +306,7 @@ Then nobody hands out tokens by hand:
 
 - **People**: `docket login <url>` opens the browser and saves a token for you, good for 90 days.
 - **Agents on your computer**: `docket mcp` signs itself in through your SSO the first time a tool is called and gets
-  its own agent token, named `<you>-agent-xxxx`, good for a day. Each session is its own agent in the log. If your
+  its own agent token, named `docket-<you>-xxxx`, good for a day. Each session is its own agent in the log. If your
   browser is already signed in, nobody clicks anything. `docket mcp --as <name>` is one named agent instead, whose token
   is kept and reused. `--paths` and `--max-lines` limit what it may change.
 - **Agents somewhere else** (a cloud sandbox, CI): issue a token on the page under Tokens and paste it into that
