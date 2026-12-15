@@ -62,6 +62,11 @@ pushes merges, branches and its own state to the remote. The remote can be GitHu
 docket needs a git URL and push access, nothing else. See [deploy/HETZNER.md](deploy/HETZNER.md) for a complete setup
 on a small VPS with Docker and automatic HTTPS.
 
+Behind a reverse proxy or load balancer, the server keeps an idle connection open for 125 seconds, longer than most
+proxies do (AWS's Application Load Balancer keeps them 60 by default). If the server closed one first, a proxy reusing
+it at that moment would answer 502 for a request docket never saw. Set `DOCKET_KEEP_ALIVE_SECONDS` above your proxy's
+idle timeout if it is longer.
+
 Checks run the change's own code, so docket treats them as hostile. They run on a plain copy of the merge result
 (not a worktree of the server's mirror), with a minimal environment that never includes the server's own (so never
 `DOCKET_GIT_TOKEN`). The copy is a git repository with two commits: the base, then the merge result on top of it, on

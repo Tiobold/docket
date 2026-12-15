@@ -92,6 +92,7 @@ export async function startServer({
   publicUrl = process.env.DOCKET_PUBLIC_URL ?? null, slackWebhook = process.env.DOCKET_SLACK_WEBHOOK ?? null,
   notifyEvents = process.env.DOCKET_NOTIFY_EVENTS ?? null, oidc = oidcConfigFromEnv(), app = appConfigFromEnv(),
   delegateDays = Number(process.env.DOCKET_DELEGATE_MAX_AGE_DAYS ?? 30),
+  keepAliveSeconds = keepAliveFromEnv(),
 }) {
   const cwd = initData({ dataDir, url });
   // As a GitHub App: put a fresh installation token in DOCKET_GIT_TOKEN before the first fetch, and keep it fresh.
@@ -406,6 +407,11 @@ export async function startServer({
   const loop = async () => { if (stopped) return; await work(); if (!stopped) timer = setTimeout(loop, everyMs); };
   const kick = () => { setImmediate(() => work()); };
 
+  // Behind a proxy, keep idle connections open longer than the proxy does: if the server closes one first, a proxy
+  // that reuses it at that moment answers 502 for a request docket never saw. Node's default is 5 seconds; most
+  // load balancers keep idle connections for 60 or more.
+  server.keepAliveTimeout = keepAliveSeconds * 1000;
+  server.headersTimeout = server.keepAliveTimeout + 5000;
   await new Promise((ok, fail) => { server.once('error', fail); server.listen(port, host, ok); });
   const addr = server.address();
   const local = `http://${addr.family === 'IPv6' ? `[${addr.address}]` : addr.address}:${addr.port}`;
@@ -417,6 +423,15 @@ export async function startServer({
     drain: async () => { while (busy) await new Promise((r) => setTimeout(r, 10)); await work(); await engine.settle(); },
     stop: () => new Promise((ok) => { stopped = true; clearTimeout(timer); clearInterval(renew); server.close(() => engine.settle().then(ok)); server.closeAllConnections?.(); }),
   };
+}
+
+/** DOCKET_KEEP_ALIVE_SECONDS: how long an idle connection stays open, 125 by default; a whole number from 1 to 3600. */
+export function keepAliveFromEnv(env = process.env) {
+  const raw = env.DOCKET_KEEP_ALIVE_SECONDS;
+  if (raw == null || raw === '') return 125;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 3600) throw new Error(`DOCKET_KEEP_ALIVE_SECONDS must be a whole number of seconds from 1 to 3600, not "${raw}"`);
+  return n;
 }
 
 // The review page: three files, no build step, nothing from other origins.
