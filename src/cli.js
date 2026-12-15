@@ -85,6 +85,7 @@ function printAttempt(a, out) {
   }
   if (a.approval) out(`  approved by ${a.approval.by}${a.approval.self ? ' (self, owner)' : ''}`);
   if (a.pull) out(`  pull request #${a.pull.number}${a.pull.url ? ` ${a.pull.url}` : ''}${a.status === 'landing' && a.landing ? `: ${a.landing.state}${a.landing.position ? `, position ${a.landing.position}` : ''}` : ''}`);
+  if (a.ciPull) out(`  CI pull request #${a.ciPull.number}${a.ciPull.url ? ` ${a.ciPull.url}` : ''} (open while it waits; approve in ${NAME}, never merge it on GitHub)`);
   if (a.mergeCommit) out(`  merged as ${a.mergeCommit.slice(0, 10)}`);
   if (a.next) { out('  next:'); for (const s of a.next) out(`    ${s}`); }
 }

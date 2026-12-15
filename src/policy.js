@@ -23,6 +23,8 @@ import { matchesAny } from './glob.js';
 //                                                     named check that reports "skipped" counts as passed;
 //   "ci": { ..., "mustRun": { "main-validation": ["force-app/**"] } }
 //                                                     a check that may skip, except when the change touches these
+//   "ci": { ..., "keepPullForApproval": true }        an attempt that passes and waits for a person keeps its CI
+//                                                     pull request open (for people to find), until it leaves the wait
 //   "land": "docket",                                 or "github-merge-queue": a pull request through GitHub's queue
 //   "intents": { "titlePattern": "^[A-Z]+-\\d+ ", "minDescription": 200, "descriptionMatches": ["^#* *Why"],
 //                "hint": "start the title with the ticket key; the description is the spec" }
@@ -69,6 +71,8 @@ export function parsePolicy(text) {
     if (c.trigger !== undefined && !['pull_request', 'push'].includes(c.trigger)) throw new PolicyError('ci.trigger is pull_request or push');
     if (c.draft !== undefined && typeof c.draft !== 'boolean') throw new PolicyError('ci.draft is true or false');
     if (c.skipped !== undefined && !['pass', 'fail'].includes(c.skipped)) throw new PolicyError('ci.skipped is pass or fail');
+    if (c.keepPullForApproval !== undefined && typeof c.keepPullForApproval !== 'boolean') throw new PolicyError('ci.keepPullForApproval is true or false');
+    if (c.keepPullForApproval && c.trigger === 'push') throw new PolicyError('ci.keepPullForApproval keeps the CI pull request open, so it needs "trigger": "pull_request"');
     if (c.mustRun !== undefined) {
       const m = c.mustRun;
       const ok2 = m && typeof m === 'object' && !Array.isArray(m) && Object.entries(m).every(([n, g]) => n.trim() && Array.isArray(g) && g.length && g.every((x) => typeof x === 'string' && x.trim()));
@@ -78,7 +82,7 @@ export function parsePolicy(text) {
     }
     p.ci = {
       github: c.github, trigger: c.trigger ?? 'pull_request', timeoutSec: Number(c.timeoutSec) > 0 ? Number(c.timeoutSec) : 1800,
-      draft: c.draft ?? true, skipped: c.skipped ?? 'pass', mustRun: c.mustRun ?? {},
+      draft: c.draft ?? true, skipped: c.skipped ?? 'pass', mustRun: c.mustRun ?? {}, keepPullForApproval: c.keepPullForApproval ?? false,
     };
   } else p.ci = null;
   p.intents = parseIntents(p.intents);

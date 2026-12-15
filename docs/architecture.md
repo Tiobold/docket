@@ -99,6 +99,12 @@ sequenceDiagram
 Docket never merges through that pull request. It exists only so your workflows run on the exact commit that will
 land. The pull request body carries the intent's description, so workflows that read a spec from it still work.
 
+With `"ci": { "keepPullForApproval": true }` one case differs: when the checks passed and the verdict needs a person,
+the pull request stays open while the attempt waits, saying so, and the attempt records it as `ciPull`. Whatever ends
+the wait (an approval that lands, a rejection, an abandon, another attempt merging, a newer push) closes it with a
+comment saying why and deletes its branch, in the background, so GitHub being unreachable never holds up the attempt.
+Approvals still come only through docket: directly, or from an agent with `approve-for` relaying a person's approval.
+
 ## Where things are kept
 
 | What | Where | Readable with |
