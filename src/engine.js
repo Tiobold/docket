@@ -196,11 +196,19 @@ export class Engine {
     return next;
   }
 
-  approve({ attemptId, by }) {
+  /**
+   * A person approves an attempt waiting for one. With `via`, an agent allowed to approve for people carries the
+   * person's approval (the server has checked the scope and who the person is); it must name the head it showed them,
+   * and may not carry one for its own attempt. `headSha`, when given, must still be the attempt's head.
+   */
+  approve({ attemptId, by, via = null, headSha = null }) {
     if (by.kind !== 'human') throw forbidden('only people approve');
     const a = this.attempt(attemptId);
     if (!a) throw missing(`no attempt ${attemptId}`);
     if (a.status !== 'awaiting-approval') throw conflict(`attempt ${attemptId} is ${a.status}, not awaiting approval`);
+    if (via && !headSha) throw bad('an approval for a person names the head it showed them (headSha)');
+    if (headSha && headSha !== a.headSha) throw conflict(`attempt ${attemptId} is at ${String(a.headSha).slice(0, 7)}, not ${String(headSha).slice(0, 7)}: new code came in, look again`);
+    if (via && via === a.agent) throw forbidden(`${via} may not carry an approval for its own attempt`);
     // A rule can say who approves its files (docket.json "approvers"): the approver has to match every such rule.
     const missing = missingApprovals(by, a.evidence?.approvers);
     if (missing.length) throw forbidden(`${by.name} may not approve this: ${missing.map((n) => `${n.files.slice(0, 3).join(', ')}${n.fileCount > 3 ? ` and ${n.fileCount - 3} more` : ''} need${n.fileCount === 1 ? 's' : ''} one of ${n.approvers.join(', ')}`).join('; ')}`);
@@ -213,8 +221,8 @@ export class Engine {
       if (!allowed) throw forbidden('docket.json sets ownerSelfApproval to false: another person has to approve');
     }
     const who = { name: by.name, email: by.email ?? null, roles: by.roles ?? [], groups: by.groups ?? [] };
-    const next = this.#set(a, 'queued', { approval: { by: by.name, self, at: this.now(), headSha: a.headSha, who } });
-    this.emit('approved', { intent: a.intent, attempt: a.id, by: by.name, self, head: a.headSha });
+    const next = this.#set(a, 'queued', { approval: { by: by.name, self, at: this.now(), headSha: a.headSha, who, ...(via ? { via } : {}) } });
+    this.emit('approved', { intent: a.intent, attempt: a.id, by: by.name, self, head: a.headSha, ...(via ? { via } : {}) });
     return next;
   }
 
@@ -418,7 +426,7 @@ export class Engine {
     if (policy.land === 'github-merge-queue') return this.#land({ a, intent, evidence, trailers });
 
     const final = git(['commit-tree', treeSha, '-p', baseSha, ...(policy.mergeMethod === 'merge' ? ['-p', head] : []), '-m',
-      `${intent.title}\n\n${[...trailers, `${title(NAME)}-Evidence: ${evidence.checks.length ? `${evidence.checks.map((c) => c.name).join(', ')} passed on the merge result` : 'no checks configured'}`, ...(a.approval ? [`${title(NAME)}-Approved-By: ${a.approval.by}${a.approval.self ? ' (self, owner)' : ''}`] : [])].join('\n')}`,
+      `${intent.title}\n\n${[...trailers, `${title(NAME)}-Evidence: ${evidence.checks.length ? `${evidence.checks.map((c) => c.name).join(', ')} passed on the merge result` : 'no checks configured'}`, ...(a.approval ? [`${title(NAME)}-Approved-By: ${a.approval.by}${a.approval.self ? ' (self, owner)' : ''}`, ...(a.approval.via ? [`${title(NAME)}-Approved-Via: ${a.approval.via}`] : [])] : [])].join('\n')}`,
     ], { cwd: this.cwd, env: author });
     // A plain push is a fast-forward or nothing: if the base moved while we checked, requeue and judge again.
     const pushed = run(['push', '--quiet', this.remote, `${final}:refs/heads/${intent.base}`], { cwd: this.cwd });
@@ -437,7 +445,7 @@ export class Engine {
     this.#finish(a, 'merged', { evidence, mergeCommit: final });
     for (const other of this.attempts({ intentId: intent.id, status: ACTIVE })) this.#finish(other, 'superseded', { reason: `attempt ${a.id} merged first` });
     this.store.put(INTENT + intent.id, { ...intent, status: 'merged', closedAt: this.now(), mergedAttempt: a.id, mergeCommit: final, preBase: baseSha });
-    return this.emit('merged', { intent: intent.id, attempt: a.id, agent: a.agent, base: intent.base, commit: final, approvedBy: a.approval?.by ?? null, selfApproved: !!a.approval?.self });
+    return this.emit('merged', { intent: intent.id, attempt: a.id, agent: a.agent, base: intent.base, commit: final, approvedBy: a.approval?.by ?? null, selfApproved: !!a.approval?.self, approvedVia: a.approval?.via ?? null });
   }
 
   /**
@@ -485,7 +493,7 @@ export class Engine {
       `Landed by docket. Evidence: ${evidence.checks.length ? evidence.checks.map((c) => c.name).join(', ') : 'none from docket'}; GitHub's merge queue runs the required checks on the merge group.`,
       '',
       ...trailers,
-      ...(a.approval ? [`${title_(NAME)}-Approved-By: ${a.approval.by}${a.approval.self ? ' (self, owner)' : ''}`] : []),
+      ...(a.approval ? [`${title_(NAME)}-Approved-By: ${a.approval.by}${a.approval.self ? ' (self, owner)' : ''}`, ...(a.approval.via ? [`${title_(NAME)}-Approved-Via: ${a.approval.via}`] : [])] : []),
     ].join('\n').trim();
     let pull;
     try {
@@ -531,7 +539,7 @@ export class Engine {
         this.#finish(now, 'merged', { mergeCommit: st.mergeCommit });
         for (const other of this.attempts({ intentId: intent.id, status: ACTIVE })) this.#finish(other, 'superseded', { reason: `attempt ${now.id} merged first` });
         this.store.put(INTENT + intent.id, { ...intent, status: 'merged', closedAt: this.now(), mergedAttempt: now.id, mergeCommit: st.mergeCommit, via: 'github-merge-queue', pull: now.pull.number });
-        events.push(this.emit('merged', { intent: intent.id, attempt: now.id, agent: now.agent, base: intent.base, commit: st.mergeCommit, via: 'github-merge-queue', pull: now.pull.number, approvedBy: now.approval?.by ?? null, selfApproved: !!now.approval?.self }));
+        events.push(this.emit('merged', { intent: intent.id, attempt: now.id, agent: now.agent, base: intent.base, commit: st.mergeCommit, via: 'github-merge-queue', pull: now.pull.number, approvedBy: now.approval?.by ?? null, selfApproved: !!now.approval?.self, approvedVia: now.approval?.via ?? null }));
         continue;
       }
       if (st.state === 'closed') {

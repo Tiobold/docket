@@ -116,6 +116,36 @@ the page says who may approve which files and greys Approve out for everyone els
 person, as before. A GitHub team (`@org/team`) is refused: docket cannot read GitHub teams, so map the team to an app
 role or group in your identity provider.
 
+### Approving for a person
+
+A chat bot or another tool can carry a person's approval, so they can approve from where they already are. The
+approval stays theirs: docket checks them as if they had pressed Approve on the page, and records the agent beside them.
+
+On the server, grant the agent the scope (a token issued to that agent later starts without it):
+
+```sh
+docket token scope chat-bot approve-for        # --off to withdraw it
+```
+
+The agent then approves with the person and the head it showed them:
+
+```
+POST /v1/attempts/<id>/approve   { "onBehalfOf": "ana@example.com", "headSha": "<the head the person saw>" }
+```
+
+`onBehalfOf` is a docket name or an email. The person must be known to the server: signed in with single sign-on within
+`DOCKET_DELEGATE_MAX_AGE_DAYS` (30 by default; the roles and groups of that sign-in count), or holding a live person
+token. Then the usual rules apply: the rule's `approvers`, nobody approving their own work unless an owner the policy
+lets, and the attempt still waiting at that head. A head that moved, an agent without the scope, a person caller
+sending `onBehalfOf`, and an agent approving its own attempt are all refused. The merge carries both trailers:
+
+```
+Docket-Approved-By: ana
+Docket-Approved-Via: chat-bot
+```
+
+The scope trusts the agent to say who the person is, so grant it only to an agent that authenticates them itself.
+
 ### Spec first: what an intent must say
 
 ```json

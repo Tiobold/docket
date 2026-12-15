@@ -17,7 +17,7 @@ export function listTokens(dataDir) {
 }
 
 const live = (t, now = Date.now()) => !t.expiresAt || t.expiresAt > now;
-const identityOf = (t) => ({ name: t.name, kind: t.kind, owner: !!t.owner, paths: t.paths, maxLines: t.maxLines, tokenId: t.id, issuedBy: t.issuedBy ?? null, email: t.email ?? null, roles: t.roles ?? [], groups: t.groups ?? [] });
+const identityOf = (t) => ({ name: t.name, kind: t.kind, owner: !!t.owner, scopes: t.scopes ?? [], paths: t.paths, maxLines: t.maxLines, tokenId: t.id, issuedBy: t.issuedBy ?? null, email: t.email ?? null, roles: t.roles ?? [], groups: t.groups ?? [] });
 const DAY = 86_400_000;
 
 function save(dataDir, tokens) {
@@ -95,6 +95,21 @@ export function setOwner(dataDir, name, owner) {
   t.owner = !!owner;
   save(dataDir, tokens);
   return { name, kind: t.kind, owner: t.owner };
+}
+
+/** What an agent's tokens may do beyond its own work. The one scope today: approve-for, approving on a person's behalf. */
+export const SCOPES = ['approve-for'];
+
+/** Grant or withdraw a scope on every token an agent holds now. A token issued later starts without it. */
+export function setScope(dataDir, name, scope, on = true) {
+  if (!SCOPES.includes(scope)) throw new Error(`no scope called ${scope}: ${SCOPES.join(', ')}`);
+  const tokens = listTokens(dataDir);
+  const mine = tokens.filter((x) => x.name === name);
+  if (!mine.length) throw new Error(`no token called ${name}`);
+  if (mine.some((t) => t.kind !== 'agent')) throw new Error(`${name} is a person: scopes are for agents, people approve as themselves`);
+  for (const t of mine) t.scopes = on ? [...new Set([...(t.scopes ?? []), scope])] : (t.scopes ?? []).filter((x) => x !== scope);
+  save(dataDir, tokens);
+  return { name, scopes: mine[0].scopes };
 }
 
 export function removeToken(dataDir, name) {

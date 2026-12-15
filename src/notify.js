@@ -12,7 +12,7 @@ export function messageFor(e, { engine, publicUrl }) {
   const by = e.agent ? ` by ${esc(e.agent)}` : '';
   switch (e.type) {
     case 'awaiting-approval': return `:raised_hand: *${what}* needs a person: attempt ${e.attempt}${by} passed its checks. Why: ${esc((e.because ?? []).slice(0, 3).join(', '))}. ${link('Review it')}`;
-    case 'merged': return `:white_check_mark: *${what}* merged into ${esc(e.base)}${by}${e.approvedBy ? `, ${e.selfApproved ? 'self-approved by' : 'approved by'} ${esc(e.approvedBy)}` : ''}. ${link('Details')}`;
+    case 'merged': return `:white_check_mark: *${what}* merged into ${esc(e.base)}${by}${e.approvedBy ? `, ${e.selfApproved ? 'self-approved by' : 'approved by'} ${esc(e.approvedBy)}${e.approvedVia ? ` through ${esc(e.approvedVia)}` : ''}` : ''}. ${link('Details')}`;
     case 'rejected': return `:no_entry: *${what}*: attempt ${e.attempt} rejected${e.by ? ` by ${esc(e.by)}` : ''}${e.reason ? `: ${esc(e.reason)}` : ''}. ${link('Details')}`;
     case 'reverted': return `:rewind: *${what}* reverted by ${esc(e.by)}.`;
     case 'failed': return `:x: *${what}*: attempt ${e.attempt}${by} failed: ${esc(e.reason)}. ${link('Details')}`;

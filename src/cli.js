@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { Client, ClientError, saveConfig, loadConfig, browserLogin, openBrowser } from './client.js';
-import { addToken, listTokens, removeToken, setOwner } from './auth.js';
+import { addToken, listTokens, removeToken, setOwner, setScope } from './auth.js';
 import { startServer, describe, readConfig } from './server.js';
 import { serveMcp } from './mcp.js';
 import { NAME } from './name.js';
@@ -46,6 +46,8 @@ The server (one per repository):
       DOCKET_GITHUB_APP_ID and DOCKET_GITHUB_APP_PRIVATE_KEY_FILE (installation tokens, renewed automatically)
   ${NAME} token add <name> --agent|--human|--owner [--paths 'src/**'] [--max-lines 400]
   ${NAME} token owner <name> [--off]   an owner is a human who may approve their own work (recorded as such)
+  ${NAME} token scope <agent> approve-for [--off]
+                                       let an agent carry a person's approval (approve with onBehalfOf)
   ${NAME} token ls
   ${NAME} token rm <name>
 
@@ -168,13 +170,18 @@ export async function main(argv, { out = (s) => process.stdout.write(s + '\n'), 
         show(r, () => out(r.owner ? `${r.name} is an owner: they may approve their own work, and it is recorded as self-approved` : `${r.name} is no longer an owner`));
         return 0;
       }
+      if (sub === 'scope') {
+        const r = setScope(dataDir, name, rest[2], !flags.off);
+        show(r, () => out(r.scopes.includes(rest[2]) ? `${r.name} may ${rest[2]}: its approvals are recorded as the person's, through ${r.name}` : `${r.name} may no longer ${rest[2]}`));
+        return 0;
+      }
       if (sub === 'ls') {
         const ts = listTokens(dataDir).map(({ hash, ...t }) => t);
-        show(ts, () => { if (!ts.length) out('no tokens'); for (const t of ts) out(`${t.name.padEnd(20)} ${(t.owner ? 'owner' : t.kind).padEnd(6)} ${t.paths ? `paths ${t.paths.join(',')}` : 'all paths'}${t.maxLines ? `, max ${t.maxLines} lines` : ''}`); });
+        show(ts, () => { if (!ts.length) out('no tokens'); for (const t of ts) out(`${t.name.padEnd(20)} ${(t.owner ? 'owner' : t.kind).padEnd(6)} ${t.paths ? `paths ${t.paths.join(',')}` : 'all paths'}${t.maxLines ? `, max ${t.maxLines} lines` : ''}${t.scopes?.length ? `, may ${t.scopes.join(', ')}` : ''}`); });
         return 0;
       }
       if (sub === 'rm') { const n = removeToken(dataDir, name); out(n ? `removed ${name}` : `no token called ${name}`); return n ? 0 : 1; }
-      throw new ClientError(0, `${NAME} token add|owner|ls|rm`);
+      throw new ClientError(0, `${NAME} token add|owner|scope|ls|rm`);
     }
 
     if (cmd === 'mcp') {
