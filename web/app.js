@@ -300,6 +300,40 @@ const intentRow = (i, at = repo) => row({
   right: i.attempts?.length ? i.attempts.slice(-3).map((a) => pill(a.status)) : h('span.meta', {}, 'no attempts'),
 });
 
+// ---- work started from a ticket: the server tells the service that writes the spec, which files the intent later
+
+/** The form and what was started and is not an intent yet. Empty unless the server has a ticket service. */
+async function ticketsPart(at, intents, again) {
+  if (!me.tickets) return [];
+  const { tickets } = await call('GET', '/v1/tickets').catch(() => ({ tickets: [] }));
+  const err = h('p.error');
+  const key = h('input', { name: 'ticket', required: true, placeholder: 'e.g. ABC-123', autocomplete: 'off', pattern: me.tickets.pattern.replace(/^\^|\$$/g, ''), size: 14 });
+  const where = !at && multi() ? h('select', { name: 'repo', required: true }, h('option', { value: '' }, 'Repository…'), repos.map((r) => h('option', { value: r }, r))) : null;
+  const go = h('button.primary', {}, 'Start');
+  const submit = async (ev) => {
+    ev.preventDefault();
+    err.textContent = '';
+    go.disabled = true;
+    try { await call('POST', '/v1/tickets', { ticket: key.value.trim(), repo: where ? where.value : at ?? repos[0] }); await again(); }
+    catch (e) { err.textContent = e.message; go.disabled = false; }
+  };
+  const filed = (t) => intents.find((i) => (i.at ?? at ?? repos[0]) === t.repo && i.title.toUpperCase().startsWith(t.ticket));
+  const rows = tickets.filter((t) => (!at || t.repo === at) && Date.now() - Date.parse(t.at) < 30 * 86400_000).slice(0, 8).map((t) => {
+    const i = filed(t);
+    return row({
+      href: i ? hp(`/intent/${i.id}`, t.repo) : t.url ?? t.link ?? undefined, status: i ? 'open' : 'working', title: t.ticket,
+      meta: [repoTag(t.repo), `started by ${t.by} ${ago(Date.parse(t.at))}`], note: i ? null : t.message,
+      right: h('span.meta', {}, i ? 'intent filed' : 'spec in progress'),
+    });
+  });
+  return [
+    h('section.box', {}, h('header.box-head', {}, h('h2', {}, 'Start from a ticket')),
+      h('form.ticket-form', { onsubmit: submit }, key, where, go,
+        h('p.note', {}, 'The ticket is handed to the spec service. Its intent shows up here once the spec is signed off.'), err)),
+    rows.length ? section('Started from tickets', rows, '') : null,
+  ];
+}
+
 // ---- my work: what waits for me and what my agents are doing, in every repository
 
 async function mineView() {
@@ -314,12 +348,14 @@ async function mineView() {
     meta: [repoTag(i.at), a.agent, a.model ? ` · ${a.model}` : ''], note: a.reason, right: pill(a.status),
   })));
   const filed = intents.filter((i) => names.has(i.by)).map((i) => intentRow(i, i.at));
+  const fromTickets = await ticketsPart(null, intents, mineView);
   drawSide(list, 'mine');
   render(
     h('div.page-head', {}, h('h1', {}, 'My work'), h('p.sub', {}, list.length > 1 ? `Across ${list.length} repositories.` : `In ${list[0]?.key ?? me.repo}.`)),
     h('div.stats', {}, stat(decide.length, 'need your decision', 'hot'), stat(agents.length, 'by your agents, in progress'), stat(filed.length, 'open intents you filed'),
       stat(list.reduce((n, r) => n + r.queue.length, 0), 'in the queues')),
     section('Needs your decision', decide, 'Nothing is waiting for you.'),
+    fromTickets,
     section('Your agents', agents, 'None of your agents has work in progress.'),
     section('Intents you filed', filed, 'You have no open intents.'),
     list.length > 1 ? section('Repositories', list.map((r) => row({
@@ -333,12 +369,14 @@ async function mineView() {
 
 async function overviewView() {
   const [q, intents, log, list] = await Promise.all([call('GET', '/v1/queue'), call('GET', '/v1/intents?status=open'), call('GET', '/v1/log?limit=8'), loadRepos()]);
+  const fromTickets = await ticketsPart(repo ?? repos[0], intents.intents, overviewView);
   drawSide(list, `repo:${repo ?? repos[0]}`);
   render(
     repoHead('overview'),
     h('div.stats', {}, stat(q.waiting.length, 'waiting for a person', 'hot'), stat(q.queue.length, 'in the queue'), stat(intents.intents.length, 'open intents')),
     section('Waiting for a person', q.waiting.map((a) => waitRow(a)), 'Nothing to review.'),
     section('In the queue', q.queue.map((a) => waitRow(a)), q.busy ? 'Working.' : 'The queue is empty.'),
+    fromTickets,
     section('Open intents', intents.intents.slice(0, 8).map((i) => intentRow(i)), 'No open intents.', h('a', { href: hp('/intents') }, 'All intents')),
     section('Recent activity', log.log.map(logRow), 'Nothing yet.', h('a', { href: hp('/log') }, 'All activity')),
   );

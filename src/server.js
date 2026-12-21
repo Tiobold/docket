@@ -7,6 +7,7 @@ import { git, run } from './git.js';
 import { Engine, DocketError, ACTIVE } from './engine.js';
 import { oidcConfigFromEnv } from './oidc.js';
 import { makeAccounts } from './accounts.js';
+import { ticketHookFromEnv } from './tickets.js';
 import { send, bodyOf } from './http.js';
 import { repoKey } from './repokey.js';
 import { missingApprovals } from './policy.js';
@@ -77,7 +78,7 @@ export async function startServer({
   dataDir, url, port = 8788, host = '127.0.0.1', everyMs = 5000, now = () => Date.now(), log = () => {},
   publicUrl = process.env.DOCKET_PUBLIC_URL ?? null, slackWebhook = process.env.DOCKET_SLACK_WEBHOOK ?? null,
   notifyEvents = process.env.DOCKET_NOTIFY_EVENTS ?? null, oidc = oidcConfigFromEnv(), app = appConfigFromEnv(),
-  delegateDays = Number(process.env.DOCKET_DELEGATE_MAX_AGE_DAYS ?? 30),
+  delegateDays = Number(process.env.DOCKET_DELEGATE_MAX_AGE_DAYS ?? 30), ticketHook = ticketHookFromEnv(),
   keepAliveSeconds = keepAliveFromEnv(),
   // Several repositories: where the shared tokens.json and people.json are, and what makes this a worker.
   authDir = null, worker = null,
@@ -104,7 +105,7 @@ export async function startServer({
 
   // This repository's key, owner/name: requests may name it (/r/<owner>/<name>/v1/...), and a token may be limited to it.
   const key = worker?.key ?? repoKey(readConfig(dataDir).url);
-  const accounts = makeAccounts({ dataDir: authDir ?? dataDir, oidc, publicUrl, now, log, delegateDays, emit: (type, data) => engine.emit(type, data), label, repos: [key] });
+  const accounts = makeAccounts({ ticketHook, dataDir: authDir ?? dataDir, oidc, publicUrl, now, log, delegateDays, emit: (type, data) => engine.emit(type, data), label, repos: [key] });
 
   // An approval: the caller's own, or, with onBehalfOf, a person's carried by an agent the server granted approve-for.
   // The person is checked as if they had clicked Approve themselves: known to this server, on the rule's approvers, and

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DocketError } from './engine.js';
 import { makeAccounts } from './accounts.js';
+import { ticketHookFromEnv } from './tickets.js';
 import { oidcConfigFromEnv } from './oidc.js';
 import { send } from './http.js';
 import { repoKey, KEY } from './repokey.js';
@@ -64,7 +65,7 @@ function initFront({ dataDir, repos, log }) {
 export async function startFront({
   dataDir, urls, port = 8788, host = '127.0.0.1', everyMs = 5000, now = () => Date.now(), log = () => {},
   publicUrl = process.env.DOCKET_PUBLIC_URL ?? null, oidc = oidcConfigFromEnv(),
-  delegateDays = Number(process.env.DOCKET_DELEGATE_MAX_AGE_DAYS ?? 30), keepAliveSeconds = keepAliveFromEnv(),
+  delegateDays = Number(process.env.DOCKET_DELEGATE_MAX_AGE_DAYS ?? 30), keepAliveSeconds = keepAliveFromEnv(), ticketHook = ticketHookFromEnv(),
   workerEnv = {},
 }) {
   if (process.env.DOCKET_GITHUB_REPO) throw new Error('DOCKET_GITHUB_REPO names one repository: unset it when serving several (each is read from its URL)');
@@ -112,7 +113,7 @@ export async function startFront({
 
   const label = `${repos.length} repositories`;
   const keys = repos.map((r) => r.key);
-  const accounts = makeAccounts({ dataDir, oidc, publicUrl, now, log, delegateDays, emit: (type, data) => log(describe({ type, ...data })), label, repos: keys });
+  const accounts = makeAccounts({ ticketHook, dataDir, oidc, publicUrl, now, log, delegateDays, emit: (type, data) => log(describe({ type, ...data })), label, repos: keys });
   const mayUse = (by, r) => !by.repos || by.repos.includes(r.key);
 
   /** Pass a request to a repository's worker, with who is asking, and its answer back. */

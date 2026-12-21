@@ -7,6 +7,7 @@ import { Oidc, matches } from './oidc.js';
 import { findPerson, recordSignIn } from './people.js';
 import { send, bodyOf } from './http.js';
 import { NAME } from './name.js';
+import { ticketHookFromEnv, makeTickets } from './tickets.js';
 
 // Who is calling, and everything about identities that is not about one repository: sessions for the page, single
 // sign-on, command-line sign-in, and the tokens people issue. One of these serves a whole server, whether it manages
@@ -14,7 +15,8 @@ import { NAME } from './name.js';
 //
 // dataDir holds tokens.json and people.json. label names what the server manages, for people; repos lists the
 // repositories' keys (owner/name). emit(type, data) records a token being issued or revoked.
-export function makeAccounts({ dataDir, oidc, publicUrl, now, log, delegateDays, emit, label, repos }) {
+export function makeAccounts({ dataDir, oidc, publicUrl, now, log, delegateDays, emit, label, repos, ticketHook = ticketHookFromEnv() }) {
+  const tickets = makeTickets({ dataDir, hook: ticketHook, publicUrl, now, log });
   /** The repositories a new token is limited to: null for all, else each must be one this server manages. */
   const repoScope = (given) => {
     const list = (Array.isArray(given) ? given : String(given ?? '').split(',')).map((x) => String(x).trim()).filter(Boolean);
@@ -160,7 +162,19 @@ export function makeAccounts({ dataDir, oidc, publicUrl, now, log, delegateDays,
     const GET = req.method === 'GET';
     const POST = req.method === 'POST';
     let m;
-    if (GET && path === '/v1/whoami') return send(res, 200, { ...by, repo: label, repos, sso: !!sso });
+    if (GET && path === '/v1/whoami') return send(res, 200, { ...by, repo: label, repos, sso: !!sso, tickets: canIssue(by) ? tickets.view() : null });
+    // Work started from a ticket: the configured service is told, and files the intent when it has one.
+    if (path === '/v1/tickets' && (GET || POST)) {
+      if (!ticketHook) throw new DocketError(404, `this ${NAME} starts nothing from tickets (DOCKET_TICKET_HOOK_URL is not set)`);
+      const mayUse = (r) => repos.includes(r) && (!by.repos || by.repos.includes(r));
+      if (GET) return send(res, 200, { tickets: tickets.list(mayUse) });
+      if (!canIssue(by)) throw new DocketError(403, 'a person starts work from a ticket, on the page');
+      const b = await bodyOf(req);
+      const repo = b.repo ? String(b.repo) : repos.length === 1 ? repos[0] : null;
+      if (!repo) throw new DocketError(400, `which repository? This ${NAME} manages ${repos.join(', ')}`);
+      if (!mayUse(repo)) throw new DocketError(403, `${repo.slice(0, 100)} is not a repository you can start work in here`);
+      return send(res, 201, await tickets.start({ ticket: b.ticket, repo, by }));
+    }
     // Tokens issued by people: their agents' tokens, and their own command line's.
     if (POST && path === '/v1/cli-auth') {
       if (!canIssue(by) || !cookie) throw new DocketError(403, 'sign in on the page to sign in a command line');

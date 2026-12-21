@@ -80,7 +80,26 @@ seeing any other history. They also get the intent: `DOCKET_INTENT`, `DOCKET_INT
 server's process. Anything a check leaves running is killed when it exits. They still have the network and the CPU,
 so give the box nothing else worth stealing.
 
-### Several repositories
+### Starting from a ticket
+
+Docket knows nothing about ticket systems. If something else turns a ticket into a spec and files the intent (a spec
+agent, a workflow), the page can hand it the ticket:
+
+```sh
+DOCKET_TICKET_HOOK_URL=https://spec.example.com/docket/tickets
+DOCKET_TICKET_HOOK_SECRET=<at least 32 characters>
+DOCKET_TICKET_URL=https://example.atlassian.net/browse/{key}   # optional: links a ticket
+DOCKET_TICKET_PATTERN='^[A-Z][A-Z0-9]+-\d+$'                    # optional: what a key looks like
+```
+
+With these set, signed-in people get **Start from a ticket** on the page. Docket POSTs
+`{ ticket, repo, requestedBy: { name, email }, docket }` to the hook, signed
+(`x-docket-signature: sha256=HMAC(secret, "<x-docket-timestamp>.<body>")`), and shows what it answers: `{ message, url }`
+on success, `{ error }` with a 4xx to refuse. The request is listed as "spec in progress" until an intent whose title
+starts with the ticket key is filed in that repository. Agents cannot start tickets, and nothing is filed by Docket
+itself.
+
+## Several repositories
 
 Give `docket serve` more than one URL (or `DOCKET_REPOS`, separated by spaces or commas) and one server manages them
 all:
