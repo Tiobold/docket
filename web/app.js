@@ -56,6 +56,81 @@ function linkify(text) {
   return out;
 }
 
+/** Inline Markdown: `code`, **bold**, [text](url) and bare URLs. Anything else stays as written. */
+function inline(text) {
+  const out = [];
+  let last = 0;
+  const link = (href, ...kids) => h('a', { href, target: '_blank', rel: 'noopener noreferrer' }, kids);
+  for (const m of String(text).matchAll(/`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>"')]+/g)) {
+    out.push(text.slice(last, m.index));
+    last = m.index + m[0].length;
+    if (m[1] !== undefined) out.push(h('code', {}, m[1]));
+    else if (m[2] !== undefined) out.push(h('strong', {}, inline(m[2])));
+    else if (m[3] !== undefined) out.push(link(m[4], m[3]));
+    else {
+      // A full stop or comma after a URL belongs to the sentence, not the address.
+      const url = m[0].replace(/[.,;:!?]+$/, '');
+      out.push(link(url, url), m[0].slice(url.length));
+    }
+  }
+  out.push(String(text).slice(last));
+  return out;
+}
+
+/**
+ * A description or an agent's notes, written as light Markdown: headings, paragraphs, bullet and
+ * numbered lists (nested by indent) and fenced code. Built as elements, so nothing in it runs as HTML.
+ */
+function prose(text) {
+  const root = h('div.prose');
+  const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
+  let para = null;   // the open paragraph's lines
+  let lists = [];    // open lists, outermost first: { indent, el, item }
+  const flush = () => { if (para) root.append(h('p', {}, inline(para.join('\n')))); para = null; };
+  const close = () => { flush(); lists = []; };
+  for (let n = 0; n < lines.length; n++) {
+    const line = lines[n];
+    let m;
+    if ((m = line.match(/^\s*(```|~~~)/))) {
+      close();
+      const code = [];
+      while (++n < lines.length && !lines[n].trimStart().startsWith(m[1])) code.push(lines[n]);
+      root.append(h('pre', {}, code.join('\n')));
+    } else if (!line.trim()) {
+      close();
+    } else if ((m = line.match(/^(#{1,6})\s+(.*?)\s*#*$/))) {
+      close();
+      root.append(h(m[1].length <= 2 ? 'h3' : 'h4', {}, inline(m[2])));
+    } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      close();
+      root.append(h('hr'));
+    } else if ((m = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/))) {
+      flush();
+      const indent = m[1].length;
+      const tag = /\d/.test(m[2]) ? 'ol' : 'ul';
+      while (lists.length && lists.at(-1).indent > indent) lists.pop();
+      let top = lists.at(-1);
+      if (!top || top.indent < indent || top.el.localName !== tag) {
+        if (top && top.indent === indent) { lists.pop(); top = lists.at(-1); }
+        const el = h(tag, tag === 'ol' && parseInt(m[2], 10) !== 1 ? { start: parseInt(m[2], 10) } : {});
+        (top ? top.item : root).append(el);
+        lists.push(top = { indent, el, item: null });
+      }
+      const box = m[3].match(/^\[([ xX])\]\s+(.*)$/);
+      top.item = h(box ? 'li.task' : 'li', {}, box ? [h('input', { type: 'checkbox', disabled: true, checked: box[1] !== ' ' }), ' '] : null, inline(box ? box[2] : m[3]));
+      top.el.append(top.item);
+    } else if (lists.length && !para) {
+      // A wrapped line carries on the list item above it.
+      lists.at(-1).item.append(' ', ...inline(line.trim()));
+    } else {
+      lists = [];
+      (para ??= []).push(line);
+    }
+  }
+  close();
+  return root;
+}
+
 // ---- sign in
 
 let methods = null;
@@ -220,7 +295,7 @@ async function intentView(id) {
     h('p', {}, h('a', { href: '#/' }, '← Inbox')),
     h('div.row', {}, h('h1', {}, i.title), pill(i.status)),
     h('p.sub', {}, `Intent `, h('span.id', {}, i.id), ` on ${i.base}, filed by ${i.by} ${ago(i.createdAt)}`),
-    i.description ? h('div.card', {}, h('p.text', {}, i.description)) : null,
+    i.description ? h('div.card', {}, prose(i.description)) : null,
     h('h2', {}, 'Attempts'),
     i.attempts.length ? i.attempts.map((a) => h('a.card.link', { href: `#/attempt/${a.id}` },
       h('div.row', {}, h('span.id', {}, a.id), pill(a.status), h('span.meta', {}, `${a.agent}${a.model ? ` · ${a.model}` : ''}`)),
@@ -257,13 +332,13 @@ async function attemptView(id) {
     h('p', {}, h('a', { href: '#/' }, '← Inbox'), ' · ', h('a', { href: `#/intent/${a.intent}` }, `intent ${a.intent}`)),
     h('div.row', {}, h('h1', {}, intent.title), pill(a.status)),
     h('p.sub', {}, 'Attempt ', h('span.id', {}, a.id), ` · started ${ago(a.createdAt)}`),
-    intent.description ? h('div.card', {}, h('p.text', {}, intent.description)) : null,
+    intent.description ? h('div.card', {}, prose(intent.description)) : null,
     a.status === 'awaiting-approval' ? h('p.jump', {}, h('a', { href: '#decide', onclick: (ev) => { ev.preventDefault(); document.getElementById('decide')?.scrollIntoView({ behavior: 'smooth' }); } }, 'Waiting for a person: review below, then decide ↓')) : null,
     h('div.card', {}, facts),
     e?.because?.length ? [h('h2', {}, 'Why it needs a person'), h('div.card', {}, e.because.map((b) => h('div', {}, b)),
       (e.approvers ?? []).map((n) => h('div.note', {}, `${n.files.slice(0, 3).join(', ')}${n.fileCount > 3 ? ` and ${n.fileCount - 3} more` : ''}: approved by ${n.approvers.join(' or ')}`)))] : null,
     h('h2', {}, 'Evidence'), checks,
-    a.notes ? [h('h2', {}, 'What the agent says'), h('div.card', {}, h('p.text', {}, a.notes))] : null,
+    a.notes ? [h('h2', {}, 'What the agent says'), h('div.card', {}, prose(a.notes))] : null,
     h('h2', {}, 'Changes'), diffView(diff),
     actions(a),
   );

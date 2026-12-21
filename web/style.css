@@ -51,6 +51,17 @@ pre { font-family: var(--mono); font-size: 12.5px; line-height: 1.45; background
 .actions { background: var(--panel); border: 2px solid var(--wait); border-radius: 10px; padding: 14px 16px; margin-top: 24px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .actions .note { flex-basis: 100%; }
 .text { white-space: pre-wrap; margin: 0; overflow-wrap: anywhere; }
+.prose { overflow-wrap: anywhere; max-width: 76ch; }
+.prose > :first-child { margin-top: 0; } .prose > :last-child { margin-bottom: 0; }
+.prose p { margin: 0 0 10px; white-space: pre-line; }
+.prose h3 { font-size: 16px; margin: 20px 0 6px; letter-spacing: -0.01em; }
+.prose h4 { font-size: 14px; margin: 16px 0 4px; }
+.prose ul, .prose ol { margin: 0 0 10px; padding-left: 22px; }
+.prose li { margin: 4px 0; } .prose li > ul, .prose li > ol { margin: 4px 0 0; }
+.prose li.task { list-style: none; margin-left: -20px; }
+.prose code { font-family: var(--mono); font-size: 0.88em; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; }
+.prose pre { margin: 0 0 10px; }
+.prose hr { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
 .jump { margin: 0 0 16px; font-size: 14px; }
 .actions textarea { flex: 1 1 260px; min-height: 38px; font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
 button { font: inherit; font-weight: 600; border-radius: 8px; padding: 8px 14px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
