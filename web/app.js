@@ -200,22 +200,191 @@ async function cliAuthView(query) {
   return go();
 }
 
-// ---- tokens: agents' tokens you issued (paste one into a remote agent's secret settings), and your own
+// ---- the frame: repository heading and tabs, the side list, rows
+
+const NS = 'http://www.w3.org/2000/svg';
+const ICONS = {
+  inbox: 'M2.5 9.5 4 3.5h8l1.5 6v3h-11zM2.5 9.5h3.2l.8 1.5h3l.8-1.5h3.2',
+  repo: 'M4 2.5h8.5v11H4a1.5 1.5 0 0 1 0-3h8.5M4 2.5A1.5 1.5 0 0 0 2.5 4v8',
+  key: 'M10.5 2.5a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM8.3 7.7 2.5 13.5M4.5 11.5l1.5 1.5',
+  intent: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM8 5.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z',
+  merged: 'M4.5 2.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM4.5 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM11.5 6.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM4.5 5.5v5M4.5 5.5c0 2 2 2.5 5.5 2.5',
+  wait: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM8 4.5V8l2.5 1.5',
+  run: 'M8 2a6 6 0 1 0 6 6M8 2v2.5',
+  bad: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4',
+  off: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM5 8h6',
+  log: 'M3 4h10M3 8h10M3 12h6',
+  plus: 'M8 3v10M3 8h10',
+};
+/** A small line icon. */
+function icon(name, cls = '') {
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('class', `icon ${cls}`.trim());
+  svg.setAttribute('aria-hidden', 'true');
+  const p = document.createElementNS(NS, 'path');
+  p.setAttribute('d', ICONS[name] ?? ICONS.off);
+  svg.append(p);
+  return svg;
+}
+const STATUS_ICON = { merged: 'merged', 'awaiting-approval': 'wait', queued: 'run', verifying: 'run', landing: 'run', working: 'run', failed: 'bad', rejected: 'bad', conflict: 'bad', open: 'intent' };
+const statusIcon = (status) => icon(STATUS_ICON[status] ?? 'off', `s-${status}`);
+
+/** One line of a list: an icon, a title, a line of detail under it, and something on the right. */
+function row({ href, status, title, id, meta, right, note }) {
+  return h(href ? 'a.item' : 'div.item', href ? { href } : {},
+    statusIcon(status),
+    h('div.item-main', {},
+      h('div.item-title', {}, h('span.title', {}, title), id ? h('span.id', {}, id) : null),
+      meta ? h('div.meta', {}, meta) : null,
+      note ? h('div.item-note', {}, note) : null),
+    right ? h('div.item-right', {}, right) : null);
+}
+/** A titled list in a box, with a count; says so when it is empty. */
+function section(title, rows, empty, more) {
+  return h('section.box', {},
+    h('header.box-head', {}, h('h2', {}, title), h('span.count', {}, String(rows.length)), more ? h('span.box-more', {}, more) : null),
+    rows.length ? h('div.list', {}, rows) : h('p.empty', {}, empty));
+}
+const stat = (n, label, cls = '') => h('div.stat', {}, h('div.stat-n' + (cls && n ? `.${cls}` : ''), {}, String(n)), h('div.stat-l', {}, label));
+const repoTag = (at) => (multi() && at && !repo ? h('span.tag', {}, at.split('/').pop()) : null);
+
+/** The repository's name and its tabs, on every page about it. */
+function repoHead(active) {
+  const at = repo ?? repos[0] ?? me.repo;
+  const [owner, name] = String(at).includes('/') ? at.split('/') : ['', at];
+  const tab = (key, label, path, ico) => h('a.tab' + (active === key ? '.on' : ''), { href: hp(path) }, icon(ico), label);
+  return h('div.repo-head', {},
+    h('div.crumbs', {}, icon('repo'), owner ? [h('span.owner', {}, owner), h('span.slash', {}, '/')] : null, h('a.name', { href: hp('/') }, name)),
+    h('nav.tabs', {}, tab('overview', 'Overview', '/', 'inbox'), tab('intents', 'Intents', '/intents', 'intent'), tab('log', 'Activity', '/log', 'log'),
+      multi() ? tab('tokens', 'Tokens', '/tokens', 'key') : null));
+}
+
+/** Every repository this person can see, with what waits and what is queued in each. */
+let seen = { at: 0, list: [] };
+async function loadRepos(fresh = false) {
+  if (!fresh && Date.now() - seen.at < 8000) return seen.list;
+  let list = repos.map((key) => ({ key, up: true }));
+  if (multi()) list = (await call('GET', '/v1/repos')).repos;
+  list = await Promise.all(list.map(async (r) => {
+    if (!r.up) return { ...r, waiting: [], queue: [], error: 'starting' };
+    try { return { ...r, ...(await call('GET', '/v1/queue', undefined, r.key)) }; } catch (e) { return { ...r, waiting: [], queue: [], error: e.message }; }
+  }));
+  seen = { at: Date.now(), list };
+  return list;
+}
+/** Is this waiting attempt one I can decide? Not my own agent's (unless I am an owner), and not one docket.json gives to others. */
+const mineToDecide = (a) => me.kind === 'human' && a.mayApprove !== false && (a.agent !== me.name || me.owner);
+
+function drawSide(list, where) {
+  const link = (href, ico, label, n, on) => h('a.side-link' + (on ? '.on' : ''), { href }, icon(ico), h('span.side-label', {}, label), n ? h('span.badge', {}, String(n)) : null);
+  const todo = list.reduce((n, r) => n + r.waiting.filter(mineToDecide).length, 0);
+  $('#side').replaceChildren(
+    link('#/mine', 'inbox', 'My work', todo, where === 'mine'),
+    link('#/tokens', 'key', 'Tokens', 0, where === 'tokens'),
+    h('div.side-title', {}, list.length === 1 ? 'Repository' : 'Repositories'),
+    ...list.map((r) => h('a.side-link' + (where === `repo:${r.key}` ? '.on' : ''), { href: hp('/', r.key), title: r.key },
+      icon('repo'), h('span.side-label', {}, r.key.split('/').pop()), r.error ? h('span.dot.warn', { title: r.error }) : r.waiting.length ? h('span.badge.quiet', {}, String(r.waiting.length)) : null)),
+  );
+}
+
+const waitRow = (a, at = repo) => row({
+  href: hp(`/attempt/${a.id}`, at), status: a.status, title: a.title ?? `intent ${a.intent}`, id: a.id,
+  meta: [repoTag(at), `${a.agent}${a.model ? ` · ${a.model}` : ''}`, a.files != null ? ` · ${count(a.files, 'file')}, ${count(a.lines, 'line')}` : ''],
+  note: a.because?.length ? `Needs a person: ${a.because.slice(0, 3).join(', ')}` : null,
+  right: pill(a.status),
+});
+const intentRow = (i, at = repo) => row({
+  href: hp(`/intent/${i.id}`, at), status: i.status, title: i.title, id: i.id,
+  meta: [repoTag(at), `filed by ${i.by} ${ago(i.createdAt)}`, i.paths ? ` · ${i.paths.join(', ')}` : ''],
+  right: i.attempts?.length ? i.attempts.slice(-3).map((a) => pill(a.status)) : h('span.meta', {}, 'no attempts'),
+});
+
+// ---- my work: what waits for me and what my agents are doing, in every repository
+
+async function mineView() {
+  const [list, mine] = await Promise.all([loadRepos(true), me.kind === 'human' ? call('GET', '/v1/tokens').catch(() => ({ tokens: [] })) : { tokens: [] }]);
+  const names = new Set([me.name, ...mine.tokens.filter((t) => t.issuedBy === me.name).map((t) => t.name)]);
+  const open = await Promise.all(list.map(async (r) => (r.error ? [] : (await call('GET', '/v1/intents?status=open', undefined, r.key).catch(() => ({ intents: [] }))).intents.map((i) => ({ ...i, at: r.key })))));
+  const intents = open.flat();
+  const decide = list.flatMap((r) => r.waiting.filter(mineToDecide).map((a) => waitRow(a, r.key)));
+  const LIVE = ['working', 'queued', 'verifying', 'landing', 'awaiting-approval', 'conflict', 'failed'];
+  const agents = intents.flatMap((i) => i.attempts.filter((a) => names.has(a.agent) && a.agent !== me.name && LIVE.includes(a.status)).map((a) => row({
+    href: hp(`/attempt/${a.id}`, i.at), status: a.status, title: i.title, id: a.id,
+    meta: [repoTag(i.at), a.agent, a.model ? ` · ${a.model}` : ''], note: a.reason, right: pill(a.status),
+  })));
+  const filed = intents.filter((i) => names.has(i.by)).map((i) => intentRow(i, i.at));
+  drawSide(list, 'mine');
+  render(
+    h('div.page-head', {}, h('h1', {}, 'My work'), h('p.sub', {}, list.length > 1 ? `Across ${list.length} repositories.` : `In ${list[0]?.key ?? me.repo}.`)),
+    h('div.stats', {}, stat(decide.length, 'need your decision', 'hot'), stat(agents.length, 'by your agents, in progress'), stat(filed.length, 'open intents you filed'),
+      stat(list.reduce((n, r) => n + r.queue.length, 0), 'in the queues')),
+    section('Needs your decision', decide, 'Nothing is waiting for you.'),
+    section('Your agents', agents, 'None of your agents has work in progress.'),
+    section('Intents you filed', filed, 'You have no open intents.'),
+    list.length > 1 ? section('Repositories', list.map((r) => row({
+      href: hp('/', r.key), status: r.error ? 'conflict' : 'open', title: r.key,
+      meta: r.error ? (r.error === 'starting' ? 'Its worker is starting.' : r.error) : `${r.waiting.length} waiting for a person · ${r.queue.length} in the queue`,
+    })), 'No repositories.') : null,
+  );
+}
+
+// ---- a repository: overview, intents, activity
+
+async function overviewView() {
+  const [q, intents, log, list] = await Promise.all([call('GET', '/v1/queue'), call('GET', '/v1/intents?status=open'), call('GET', '/v1/log?limit=8'), loadRepos()]);
+  drawSide(list, `repo:${repo ?? repos[0]}`);
+  render(
+    repoHead('overview'),
+    h('div.stats', {}, stat(q.waiting.length, 'waiting for a person', 'hot'), stat(q.queue.length, 'in the queue'), stat(intents.intents.length, 'open intents')),
+    section('Waiting for a person', q.waiting.map((a) => waitRow(a)), 'Nothing to review.'),
+    section('In the queue', q.queue.map((a) => waitRow(a)), q.busy ? 'Working.' : 'The queue is empty.'),
+    section('Open intents', intents.intents.slice(0, 8).map((i) => intentRow(i)), 'No open intents.', h('a', { href: hp('/intents') }, 'All intents')),
+    section('Recent activity', log.log.map(logRow), 'Nothing yet.', h('a', { href: hp('/log') }, 'All activity')),
+  );
+}
+
+let intentFilter = 'open';
+async function intentsView() {
+  const [{ intents }, list] = await Promise.all([call('GET', `/v1/intents${intentFilter === 'all' ? '' : `?status=${intentFilter}`}`), loadRepos()]);
+  drawSide(list, `repo:${repo ?? repos[0]}`);
+  const chip = (key, label) => h('button.chip' + (intentFilter === key ? '.on' : ''), { type: 'button', onclick: () => { intentFilter = key; route(); } }, label);
+  render(
+    repoHead('intents'),
+    h('div.filters', {}, chip('open', 'Open'), chip('merged', 'Merged'), chip('abandoned', 'Abandoned'), chip('all', 'All')),
+    section(intentFilter === 'all' ? 'Intents' : `${intentFilter[0].toUpperCase()}${intentFilter.slice(1)} intents`, intents.map((i) => intentRow(i)), 'None.'),
+  );
+}
+
+const logRow = (e) => h(e.attempt ? 'a.item.slim' : 'div.item.slim', e.attempt ? { href: hp(`/attempt/${e.attempt}`) } : {},
+  h('span.when', {}, ago(e.at)), h('div.item-main', {}, e.text));
+
+async function logView() {
+  const [{ log }, list] = await Promise.all([call('GET', '/v1/log?limit=200'), loadRepos()]);
+  drawSide(list, `repo:${repo ?? repos[0]}`);
+  render(repoHead('log'), section('Activity', log.map(logRow), 'Nothing yet.'));
+}
+
+// ---- tokens: agents' tokens you issued (paste one into a remote agent's secret settings), and your own.
+// With several repositories a token is for all of them or for some: the list can be narrowed to one.
 
 async function tokensView(fresh) {
-  const { tokens } = await call('GET', '/v1/tokens');
+  const [{ tokens }, list] = await Promise.all([call('GET', '/v1/tokens'), loadRepos()]);
+  const scope = multi() ? repo : null;
+  drawSide(list, scope ? `repo:${scope}` : 'tokens');
   const err = h('p.error');
   const f = {
     name: h('input', { name: 'name', required: true, placeholder: 'e.g. claude-cloud', autocomplete: 'off' }),
-    paths: h('input', { name: 'paths', placeholder: "optional, e.g. src/**, docs/**" }),
-    maxLines: h('input', { name: 'maxLines', type: 'number', min: 1, placeholder: 'optional' }),
+    paths: h('input', { name: 'paths', placeholder: 'all paths, or e.g. src/**, docs/**' }),
+    maxLines: h('input', { name: 'maxLines', type: 'number', min: 1, placeholder: 'no limit' }),
     days: h('input', { name: 'days', type: 'number', min: 1, max: 365, value: 30 }),
-    repos: h('input', { name: 'repos', placeholder: 'optional, e.g. ' + (repos[0] ?? 'owner/name') }),
   };
+  const boxes = repos.map((key) => h('input', { type: 'checkbox', value: key, checked: scope === key }));
   const issue = async (ev) => {
     ev.preventDefault();
     try {
-      const t = await call('POST', '/v1/tokens', { name: f.name.value.trim(), paths: f.paths.value, maxLines: f.maxLines.value || null, days: Number(f.days.value), repos: f.repos.value });
+      const only = boxes.filter((b) => b.checked).map((b) => b.value);
+      const t = await call('POST', '/v1/tokens', { name: f.name.value.trim(), paths: f.paths.value, maxLines: f.maxLines.value || null, days: Number(f.days.value), repos: only.length && only.length < repos.length ? only : null });
       await tokensView(t);
     } catch (e) { err.textContent = e.message; }
   };
@@ -224,114 +393,55 @@ async function tokensView(fresh) {
     ev.target.disabled = true;
     try { await call('POST', `/v1/tokens/${t.id}/revoke`, {}); await tokensView(); } catch (e) { err.textContent = e.message; ev.target.disabled = false; }
   };
+  const shown = tokens.filter((t) => !scope || !t.repos || t.repos.includes(scope));
+  const soon = (t) => t.expiresAt && t.expiresAt - Date.now() < 7 * 86400_000;
+  const tokenRow = (t) => h('tr', {},
+    h('td', {}, h('div.title', {}, t.name), t.label ? h('div.meta', {}, t.label) : null),
+    h('td', {}, h('span.kind.k-' + (t.owner ? 'owner' : t.kind), {}, t.owner ? 'owner' : t.kind === 'human' ? 'person' : 'agent')),
+    multi() ? h('td', {}, t.repos ? t.repos.map((r) => h('span.tag', { title: r }, r.split('/').pop())) : h('span.meta', {}, 'all')) : null,
+    h('td', {}, h('span.meta', {}, [t.paths ? t.paths.join(', ') : 'all paths', t.maxLines ? ` · ${t.maxLines} lines` : '', t.scopes?.length ? ` · ${t.scopes.join(', ')}` : ''].join(''))),
+    h('td', {}, h('span.meta', {}, t.issuedBy ?? 'server')),
+    h('td', {}, h('span' + (soon(t) ? '.warn-text' : '.meta'), {}, t.expiresAt ? new Date(t.expiresAt).toLocaleDateString() : 'never')),
+    h('td.end', {}, h('button.danger.small', { type: 'button', onclick: revoke(t) }, 'Revoke')));
+  const form = h('details.box.new', { open: !!err.textContent },
+    h('summary', {}, icon('plus'), 'New token for a remote agent'),
+    h('form.form', { onsubmit: issue },
+      h('label', {}, h('span', {}, 'Agent name'), f.name),
+      h('label', {}, h('span', {}, 'Days until it expires'), f.days),
+      h('label', {}, h('span', {}, 'Paths it may change'), f.paths),
+      h('label', {}, h('span', {}, 'Max lines per change'), f.maxLines),
+      multi() ? h('fieldset.wide', {}, h('legend', {}, 'Repositories it may work in'),
+        h('div.checks', {}, repos.map((key, n) => h('label.check-label', {}, boxes[n], key))),
+        h('p.note', {}, 'None ticked: every repository on this server, including ones added later.')) : null,
+      h('div.wide.form-end', {}, h('button.primary', { type: 'submit' }, 'Issue token'), err)));
   render(
-    h('h1', {}, 'Tokens'),
-    fresh ? h('div.card.fresh', {},
+    scope ? repoHead('tokens') : h('div.page-head', {}, h('h1', {}, 'Tokens'),
+      h('p.sub', {}, me.owner ? 'Every token on this server.' : 'Your own tokens and the ones you issued for your agents.')),
+    multi() ? h('div.filters', {},
+      h('a.chip' + (scope ? '' : '.on'), { href: '#/tokens' }, 'All repositories'),
+      repos.map((key) => h('a.chip' + (scope === key ? '.on' : ''), { href: hp('/tokens', key) }, key.split('/').pop()))) : null,
+    fresh ? h('div.box.fresh', {},
       h('h2', {}, `Token for ${fresh.name}`),
       h('p', {}, 'Shown once. Paste it into the remote agent\'s secret or credential form, with the server address:'),
-      h('pre.secret', {}, `DOCKET_URL=${location.origin}\nDOCKET_TOKEN=${fresh.token}`),
+      h('pre.secret', {}, `DOCKET_URL=${location.origin}\nDOCKET_TOKEN=${fresh.token}${fresh.repos?.length === 1 ? `\nDOCKET_REPOSITORY=${fresh.repos[0]}` : ''}`),
       h('p.note', {}, `Expires ${new Date(fresh.expiresAt).toLocaleDateString()}. An agent on your own computer does not need this: run docket login ${location.origin} --agent <name> there.`)) : null,
-    h('form.card', { onsubmit: issue },
-      h('h2', {}, 'Issue a token for a remote agent'),
-      h('label', {}, 'Agent name', f.name),
-      h('label', {}, 'Paths it may change', f.paths),
-      h('label', {}, 'Max lines per change', f.maxLines),
-      multi() ? h('label', {}, 'Repositories it may work in', f.repos) : null,
-      h('label', {}, 'Days until it expires', f.days),
-      h('button.primary', { type: 'submit' }, 'Issue'), err),
-    h('table.tokens', {},
-      h('thead', {}, h('tr', {}, ['Name', 'Kind', 'Limits', 'Issued by', 'Expires', ''].map((x) => h('th', {}, x)))),
-      h('tbody', {}, tokens.map((t) => h('tr', {},
-        h('td', {}, t.name, t.label ? h('span.note', {}, ` ${t.label}`) : null),
-        h('td', {}, t.owner ? 'owner' : t.kind),
-        h('td', {}, [t.paths ? t.paths.join(', ') : 'all paths', t.maxLines ? `, ${t.maxLines} lines` : '', t.repos ? `, in ${t.repos.join(', ')}` : ''].join('')),
-        h('td', {}, t.issuedBy ?? 'server'),
-        h('td', {}, t.expiresAt ? new Date(t.expiresAt).toLocaleDateString() : 'never'),
-        h('td', {}, h('button.danger.small', { type: 'button', onclick: revoke(t) }, 'Revoke')))))),
+    form,
+    h('section.box', {},
+      h('header.box-head', {}, h('h2', {}, scope ? `Tokens that work in ${scope}` : 'Tokens'), h('span.count', {}, String(shown.length))),
+      shown.length ? h('div.table-wrap', {}, h('table.tokens', {},
+        h('thead', {}, h('tr', {}, ['Name', 'Kind', multi() ? 'Repositories' : null, 'Limits', 'Issued by', 'Expires', ''].filter((x) => x !== null).map((x) => h('th', {}, x)))),
+        h('tbody', {}, shown.map(tokenRow)))) : h('p.empty', {}, 'No tokens.')),
   );
-}
-
-// ---- inbox
-
-/** An attempt that waits for a person, as a card. */
-function waitCard(a, at = repo) {
-  const own = a.agent === me.name;
-  return h('a.card.link', { href: hp(`/attempt/${a.id}`, at) },
-    h('div.row', {}, h('span.title', {}, a.title ?? `intent ${a.intent}`), pill(a.status)),
-    h('div.meta', {}, multi() && at !== repo ? `${at} · ` : '', `${a.agent}${a.model ? ` · ${a.model}` : ''} · ${count(a.files, 'file')}, ${count(a.lines, 'line')} · `, h('span.id', {}, a.id)),
-    a.because?.length ? h('p.why', {}, 'Needs a person: ', a.because.slice(0, 3).join(', ')) : null,
-    own ? h('p.note', {}, me.owner ? 'Yours: as owner you can approve it yourself.' : 'Yours: someone else has to approve it.') : null,
-  );
-}
-
-/** An attempt in the queue, as a card. */
-const flight = (a, at = repo) => h('a.card.link', { href: hp(`/attempt/${a.id}`, at) },
-  h('div.row', {}, h('span.title', {}, a.title ?? `intent ${a.intent}`), pill(a.status)),
-  h('div.meta', {}, multi() && at !== repo ? `${at} · ` : '', `${a.agent}${a.model ? ` · ${a.model}` : ''} · `, h('span.id', {}, a.id)));
-
-/** Several repositories: what waits for a person in any of them, and the way into each. */
-async function overviewView() {
-  const { repos: list } = await call('GET', '/v1/repos');
-  const each = await Promise.all(list.map(async (r) => {
-    if (!r.up) return { ...r, error: 'starting' };
-    try { return { ...r, ...(await call('GET', '/v1/queue', undefined, r.key)) }; } catch (e) { return { ...r, error: e.message }; }
-  }));
-  const waiting = each.flatMap((r) => (r.waiting ?? []).map((a) => waitCard(a, r.key)));
-  const queued = each.flatMap((r) => (r.queue ?? []).map((a) => flight(a, r.key)));
-  render(
-    h('h1', {}, 'Inbox'),
-    h('p.sub', {}, waiting.length ? `${waiting.length} waiting for a person, across ${list.length} repositories.` : 'Nothing is waiting for a person.'),
-    h('h2', {}, 'Waiting for a person'),
-    waiting.length ? waiting : h('p.empty', {}, 'Nothing to review.'),
-    h('h2', {}, 'In the queue'),
-    queued.length ? queued : h('p.empty', {}, 'The queues are empty.'),
-    h('h2', {}, 'Repositories'),
-    each.map((r) => h('a.card.link', { href: hp('/', r.key) },
-      h('div.row', {}, h('span.title', {}, r.key), r.error ? h('span.pill.s-conflict', {}, r.error === 'starting' ? 'starting' : 'not answering') : null),
-      h('div.meta', {}, r.error && r.error !== 'starting' ? r.error : r.error ? 'Its worker is starting.' : `${r.waiting.length} waiting for a person · ${r.queue.length} in the queue`))),
-  );
-}
-
-async function inboxView() {
-  const [q, intents, log] = await Promise.all([call('GET', '/v1/queue'), call('GET', '/v1/intents?status=open'), call('GET', '/v1/log?limit=12')]);
-  const intentCard = (i) => h('a.card.link', { href: hp(`/intent/${i.id}`) },
-    h('div.row', {}, h('span.title', {}, i.title), h('span.id', {}, i.id)),
-    h('div.meta', {}, `filed by ${i.by} ${ago(i.createdAt)}${i.paths ? ` · ${i.paths.join(', ')}` : ''}`),
-    i.attempts.length ? h('div.row', {}, i.attempts.map((a) => h('span', {}, h('span.id', {}, a.id), ' ', pill(a.status), ' '))) : h('p.note', {}, 'No attempts yet'));
-  render(
-    multi() ? h('p', {}, h('a', { href: '#/' }, '← All repositories')) : null,
-    h('h1', {}, multi() ? repo : 'Inbox'),
-    h('p.sub', {}, q.waiting.length ? `${q.waiting.length} waiting for a person.` : 'Nothing is waiting for a person.'),
-    h('h2', {}, 'Waiting for a person'),
-    q.waiting.length ? q.waiting.map((a) => waitCard(a)) : h('p.empty', {}, 'Nothing to review.'),
-    h('h2', {}, 'In the queue'),
-    q.queue.length ? q.queue.map((a) => flight(a)) : h('p.empty', {}, 'The queue is empty.'),
-    h('h2', {}, 'Open intents'),
-    intents.intents.length ? intents.intents.map(intentCard) : h('p.empty', {}, 'No open intents.'),
-    h('h2', {}, 'Recent activity'),
-    logList(log.log),
-    h('p', {}, h('a', { href: hp('/log') }, 'All activity →')),
-  );
-}
-
-function logList(entries) {
-  if (!entries.length) return h('p.empty', {}, 'Nothing yet.');
-  return h('div.log', {}, entries.map((e) => h(e.attempt ? 'a.card.link' : 'div.card', e.attempt ? { href: hp(`/attempt/${e.attempt}`) } : {},
-    h('div.row', {}, h('span.when', {}, ago(e.at)), h('span', {}, e.text)))));
-}
-
-async function logView() {
-  const { log } = await call('GET', '/v1/log?limit=200');
-  render(multi() ? h('p', {}, h('a', { href: hp('/') }, `← ${repo}`)) : null, h('h1', {}, 'Activity'), h('p.sub', {}, 'Every step, newest first. The same log is in the repository: git log refs/docket/log.'), logList(log));
 }
 
 // ---- an intent
 
 async function intentView(id) {
   const i = await call('GET', `/v1/intents/${id}`);
+  drawSide(await loadRepos(), `repo:${repo ?? repos[0]}`);
   render(
-    h('p', {}, h('a', { href: hp('/') }, multi() ? `← ${repo}` : '← Inbox')),
-    h('div.row', {}, h('h1', {}, i.title), pill(i.status)),
+    repoHead('intents'),
+    h('div.row.head', {}, h('h1', {}, i.title), pill(i.status)),
     h('p.sub', {}, `Intent `, h('span.id', {}, i.id), ` on ${i.base}, filed by ${i.by} ${ago(i.createdAt)}`),
     i.description ? h('div.card', {}, prose(i.description)) : null,
     h('h2', {}, 'Attempts'),
@@ -346,6 +456,7 @@ async function intentView(id) {
 async function attemptView(id) {
   const a = await call('GET', `/v1/attempts/${id}`);
   const [intent, diff] = await Promise.all([call('GET', `/v1/intents/${a.intent}`), call('GET', `/v1/attempts/${id}/diff`).catch((e) => ({ error: e.message }))]);
+  drawSide(await loadRepos(), `repo:${repo ?? repos[0]}`);
   const e = a.evidence;
   const checks = e?.checks?.length
     ? h('div.card', {}, e.checks.map((c) => h('div', {},
@@ -367,9 +478,9 @@ async function attemptView(id) {
   );
 
   render(
-    h('p', {}, h('a', { href: hp('/') }, multi() ? `← ${repo}` : '← Inbox'), ' · ', h('a', { href: hp(`/intent/${a.intent}`) }, `intent ${a.intent}`)),
-    h('div.row', {}, h('h1', {}, intent.title), pill(a.status)),
-    h('p.sub', {}, 'Attempt ', h('span.id', {}, a.id), ` · started ${ago(a.createdAt)}`),
+    repoHead('intents'),
+    h('div.row.head', {}, h('h1', {}, intent.title), pill(a.status)),
+    h('p.sub', {}, 'Attempt ', h('span.id', {}, a.id), ` · started ${ago(a.createdAt)} · `, h('a', { href: hp(`/intent/${a.intent}`) }, `intent ${a.intent}`)),
     intent.description ? h('div.card', {}, prose(intent.description)) : null,
     a.status === 'awaiting-approval' ? h('p.jump', {}, h('a', { href: '#decide', onclick: (ev) => { ev.preventDefault(); document.getElementById('decide')?.scrollIntoView({ behavior: 'smooth' }); } }, 'Waiting for a person: review below, then decide ↓')) : null,
     h('div.card', {}, facts),
@@ -423,23 +534,22 @@ async function route() {
   let hash = location.hash.replace(/^#/, '') || '/';
   let m;
   if ((m = hash.match(/^\/signin-failed\/(.*)$/))) { if (!me) return loginView(decodeURIComponent(m[1])); location.hash = '#/'; return; }
+  document.body.classList.toggle('signed-in', !!me);
   if (!me) return loginView();
   // #/r/<owner>/<name>/... is a page of that repository.
   repo = null;
   if (multi() && (m = hash.match(/^\/r\/([^/]+\/[^/]+)(\/.*)?$/))) { repo = repos.find((r) => r.toLowerCase() === m[1].toLowerCase()) ?? m[1]; hash = m[2] || '/'; }
-  $('#repo').textContent = multi() ? repo ?? me.repo : me.repo ?? '';
-  $('#activity').hidden = multi() && !repo; // activity is one repository's
-  $('#activity').setAttribute('href', hp('/log'));
   try {
     if ((m = hash.match(/^\/cli-auth\?(.*)$/))) return await cliAuthView(m[1]);
     if (hash === '/tokens') return await tokensView();
-    if (multi() && !repo) return await overviewView();
+    if (hash === '/mine' || (multi() && !repo)) return await mineView();
     if ((m = hash.match(/^\/attempt\/([0-9a-f]{6})$/))) await attemptView(m[1]);
     else if ((m = hash.match(/^\/intent\/([0-9a-f]{6})$/))) await intentView(m[1]);
+    else if (hash === '/intents') await intentsView();
     else if (hash === '/log') await logView();
-    else await inboxView();
+    else await overviewView();
   } catch (e) {
-    if (me) render(h('p.error', {}, e.message), h('p', {}, h('a', { href: '#/' }, '← Inbox')));
+    if (me) render(h('p.error', {}, e.message), h('p', {}, h('a', { href: '#/mine' }, '← My work')));
   }
 }
 
@@ -448,14 +558,15 @@ async function listen() {
   if (listening) return;
   listening = true;
   const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
-  // Don't redraw pages with forms or a token shown once, or under someone typing a reason.
-  const still = () => /^#\/(tokens|cli-auth)/.test(location.hash) || (document.activeElement && document.activeElement.tagName === 'TEXTAREA');
+  // Don't redraw pages with forms or a token shown once, or under someone typing.
+  const still = () => /^#\/(r\/[^/]+\/[^/]+\/)?(tokens|cli-auth)/.test(location.hash) || (document.activeElement && /^(TEXTAREA|INPUT)$/.test(document.activeElement.tagName));
+  // The page being looked at spans repositories: there is no one stream to wait on.
+  const wide = () => multi() && !repo;
   while (me) {
     try {
-      if (multi() && !repo) {
-        // The front page of several repositories: look again now and then, there is no one stream to wait on.
+      if (wide()) {
         await pause(15000);
-        if (me && multi() && !repo && !still()) route();
+        if (me && wide() && !still()) route();
         continue;
       }
       const at = repo;
@@ -463,7 +574,7 @@ async function listen() {
       if (seqs[k] === undefined) seqs[k] = (await call('GET', '/v1/events?wait=0', undefined, at)).seq;
       const r = await call('GET', `/v1/events?after=${seqs[k]}&wait=25`, undefined, at);
       seqs[k] = r.seq;
-      if (r.events.length > 0 && at === repo && !still()) route();
+      if (r.events.length > 0) { seen.at = 0; if (at === repo && !still()) route(); }
     } catch { await pause(5000); }
   }
   listening = false;
@@ -471,7 +582,9 @@ async function listen() {
 
 async function start() {
   $('#nav').hidden = false;
-  $('#me').textContent = `${me.name}${me.owner ? ' (owner)' : ''}`;
+  $('#me').textContent = me.name;
+  $('#role').textContent = me.owner ? 'owner' : me.kind === 'human' ? '' : me.kind;
+  $('#role').hidden = !$('#role').textContent;
   repos = me.repos ?? [];
   await route();
   listen();
@@ -481,6 +594,7 @@ $('#logout').addEventListener('click', async () => {
   await call('POST', '/v1/session/end', {}).catch(() => {});
   me = null;
   $('#nav').hidden = true;
+  document.body.classList.remove('signed-in');
   loginView();
 });
 window.addEventListener('hashchange', route);

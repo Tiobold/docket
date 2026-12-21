@@ -27,6 +27,8 @@ the workflow around it:
 - **Everything is in the repository.** State lives under `refs/docket/*` and every step is a commit on
   `refs/docket/log`, an append-only log you can read with `git log refs/docket/log`. A new server on a new machine picks
   up where the old one stopped.
+- **One server, one or many repositories.** A server gates one repository, or several at once: one sign-in, one set of
+  tokens and one page for people, with a separate queue, rules and log for each repository.
 - **API and MCP first.** Agents use the HTTP API or `docket mcp` (an MCP server on stdio). Every response says what to
   do next, and agents wait on a long-poll for the outcome instead of polling.
 
@@ -57,8 +59,9 @@ Node 20+ and git 2.38+. No dependencies.
 The full decision flow, the parts, attempt states, agent sign-in and GitHub Actions are in
 [docs/architecture.md](docs/architecture.md).
 
-`docket serve <git-url>` runs on any machine that can push to the repository. It keeps a bare mirror, runs the queue, and
-pushes merges, branches and its own state to the remote. One server can also manage [several repositories](#several-repositories). The remote can be GitHub, GitLab, or any git host:
+`docket serve <git-url> [<git-url> ...]` runs on any machine that can push to the repositories it is given: one, or
+[several](#several-repositories). For each it keeps a bare mirror, runs the queue, and pushes merges, branches and its
+own state to the remote. The remote can be GitHub, GitLab, or any git host:
 docket needs a git URL and push access, nothing else. See [deploy/HETZNER.md](deploy/HETZNER.md) for a complete setup
 on a small VPS with Docker and automatic HTTPS.
 
@@ -322,15 +325,24 @@ docket revert 4f2a9c                         # people only: a revert commit on t
 docket log
 ```
 
-Every command takes `--json`.
+Every command takes `--json`. On a server with several repositories, the commands work in the repository your clone is
+of; anywhere else add `--repo <owner>/<name>` or set `DOCKET_REPOSITORY`.
 
 ### The review page
 
 The server also serves a page for people, at its root URL. Sign in once with your token; the browser keeps a session
-cookie, never the token, and agent tokens cannot sign in. The inbox shows what waits for a person, what is in the
-queue, open intents and recent activity, and updates live. An attempt's page shows the intent, the agent and model,
-why it needs a person, each check with its output and links to CI runs, the agent's notes and the full diff, with
-Approve and Reject at the end. Owners get "Approve (self, as owner)" on their own work.
+cookie, never the token, and agent tokens cannot sign in.
+
+- **My work** gathers what is yours across every repository on the server: attempts that wait for your decision (not
+  the ones `docket.json` gives to other approvers, and not your own unless you are an owner), what your agents have in
+  progress, and the open intents you or they filed.
+- **Each repository** has an overview (what waits for a person, the queue, open intents, recent activity), its intents
+  by status, and its activity log. The pages update live.
+- **An attempt's page** shows the intent, the agent and model, why it needs a person, each check with its output and
+  links to CI runs, the agent's notes and the full diff, with Approve and Reject at the end. Owners get "Approve
+  (self, as owner)" on their own work.
+- **Tokens** lists the tokens you issued (owners: all of them) and issues new ones for remote agents. With several
+  repositories, the list narrows to one repository, and a new token is for all of them or for the ones you tick.
 
 ### Single sign-on and tokens
 

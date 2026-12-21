@@ -13,6 +13,16 @@ branch; the server is the only account that writes the base branch. The server k
 `refs/docket/*` in its mirror, and pushes it to the remote, so the history outlives the server and anyone can read it
 with plain git.
 
+### One server, several repositories
+
+Started with more than one repository, the server is a front and one worker per repository. The front answers on the
+public port: it signs people in, holds the tokens, serves the page, and passes each request under
+`/r/<owner>/<name>/` to that repository's worker with the caller's identity. A worker is the same server as for a
+single repository, a child process with its own mirror, queue, checks and GitHub App token, listening on the machine
+itself and answering only the front. Each repository so keeps exactly one writer; a long check in one does not hold up
+another; a worker that dies is started again while the others carry on. The diagram above shows one repository: with
+several, the box in the middle is the front and there is one such server behind it for each.
+
 ## What happens to a change
 
 ![What happens to a change: a straight path from intent to merge, with each check that can send it back to the agent, reject it, or wait for an approver](diagrams/flow.svg)

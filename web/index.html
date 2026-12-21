@@ -9,16 +9,16 @@
 </head>
 <body>
   <header class="top">
-    <a class="brand" href="#/">docket</a>
-    <span class="repo" id="repo"></span>
+    <a class="brand" href="#/"><span class="mark" aria-hidden="true"></span>docket</a>
     <nav id="nav" hidden>
-      <a href="#/">Inbox</a>
-      <a href="#/log" id="activity">Activity</a>
-      <a href="#/tokens">Tokens</a>
       <span class="me" id="me"></span>
+      <span class="role" id="role" hidden></span>
       <button class="link" id="logout" type="button">Sign out</button>
     </nav>
   </header>
-  <main id="main" aria-live="polite"></main>
+  <div class="shell">
+    <aside class="side" id="side" aria-label="Navigation"></aside>
+    <main id="main" aria-live="polite"></main>
+  </div>
 </body>
 </html>
