@@ -120,7 +120,8 @@ export class Client {
     try {
       res = await fetch(this.url + (about && this.repo ? `/r/${this.repo}${path}` : path), {
         method,
-        headers: { ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        // This client works out the repository itself (from the clone it is in), so the server must ask, not assume its default.
+        headers: { ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}), 'X-Docket-Asks-Repo': '1' },
         body: body ? JSON.stringify(body) : undefined,
       });
     } catch (e) {

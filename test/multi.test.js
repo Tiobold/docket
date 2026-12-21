@@ -162,3 +162,35 @@ test('one repository becomes several: the data directory is taken over, tokens a
     assert.deepEqual(await new Client({ url: front.url, token, repo: 'acme/beta', cwd: root }).intents(), []);
   } finally { await front.stop(); rmSync(root, { recursive: true, force: true }); }
 });
+
+test('several repositories: a call that names none goes to the token\'s one repository, else to the default, else is refused', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'docket-multi-'));
+  const alpha = seedRemote(root, 'acme', 'alpha');
+  const beta = seedRemote(root, 'acme', 'beta');
+  const dataDir = join(root, 'data');
+  const get = (url, token, path) => fetch(`${url}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+  const file = (url, token, title) => fetch(`${url}/v1/intents`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ title }) });
+  await assert.rejects(startFront({ dataDir: join(root, 'other'), urls: [alpha, beta], port: 0, everyMs: 200, defaultRepo: 'acme/gamma' }), /not one of acme\/alpha, acme\/beta/);
+
+  const plain = await startFront({ dataDir, urls: [alpha, beta], port: 0, everyMs: 200, defaultRepo: null });
+  const bot = addToken(dataDir, { name: 'bot', kind: 'agent' }).token;
+  const betabot = addToken(dataDir, { name: 'betabot', kind: 'agent', repos: ['acme/beta'] }).token;
+  try {
+    assert.equal((await get(plain.url, bot, '/v1/queue')).status, 400, 'no default: which repository?');
+    assert.equal((await file(plain.url, betabot, 'For beta, by its own token')).status, 201, 'a token for one repository means that one');
+  } finally { await plain.stop(); }
+
+  const front = await startFront({ dataDir, urls: [alpha, beta], port: 0, everyMs: 200, defaultRepo: 'Acme/Alpha' });
+  try {
+    assert.equal((await file(front.url, bot, 'For the default')).status, 201);
+    const titles = async (key) => (await (await get(front.url, bot, `/r/${key}/v1/intents`)).json()).intents.map((i) => i.title);
+    assert.deepEqual(await titles('acme/alpha'), ['For the default']);
+    assert.deepEqual(await titles('acme/beta'), ['For beta, by its own token']);
+    assert.deepEqual((await (await get(front.url, betabot, '/v1/intents')).json()).intents.map((i) => i.title), ['For beta, by its own token'], 'its own repository wins over the default');
+    // Docket's own client is asked which, so a command run in a clone of beta never lands in the default.
+    const dir = join(root, 'clone-beta');
+    sh(['clone', '-q', beta, dir], root);
+    assert.deepEqual((await new Client({ url: front.url, token: bot, cwd: dir }).intents()).map((i) => i.title), ['For beta, by its own token']);
+    await assert.rejects(new Client({ url: front.url, token: bot, cwd: root }).intents(), /manages several repositories/);
+  } finally { await front.stop(); rmSync(root, { recursive: true, force: true }); }
+});

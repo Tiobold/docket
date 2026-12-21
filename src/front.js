@@ -66,7 +66,7 @@ export async function startFront({
   dataDir, urls, port = 8788, host = '127.0.0.1', everyMs = 5000, now = () => Date.now(), log = () => {},
   publicUrl = process.env.DOCKET_PUBLIC_URL ?? null, oidc = oidcConfigFromEnv(),
   delegateDays = Number(process.env.DOCKET_DELEGATE_MAX_AGE_DAYS ?? 30), keepAliveSeconds = keepAliveFromEnv(), ticketHook = ticketHookFromEnv(),
-  workerEnv = {},
+  workerEnv = {}, defaultRepo = process.env.DOCKET_DEFAULT_REPO ?? null,
 }) {
   if (process.env.DOCKET_GITHUB_REPO) throw new Error('DOCKET_GITHUB_REPO names one repository: unset it when serving several (each is read from its URL)');
   const repos = planRepos({ dataDir, urls });
@@ -113,6 +113,9 @@ export async function startFront({
 
   const label = `${repos.length} repositories`;
   const keys = repos.map((r) => r.key);
+  // Clients from the days of one repository name none. With a default they keep reaching the repository they always did.
+  const fallback = defaultRepo ? repos.find((r) => r.key.toLowerCase() === String(defaultRepo).toLowerCase()) : null;
+  if (defaultRepo && !fallback) throw new Error(`DOCKET_DEFAULT_REPO is ${defaultRepo}, which is not one of ${keys.join(', ')}`);
   const accounts = makeAccounts({ ticketHook, dataDir, oidc, publicUrl, now, log, delegateDays, emit: (type, data) => log(describe({ type, ...data })), label, repos: keys });
   const mayUse = (by, r) => !by.repos || by.repos.includes(r.key);
 
@@ -151,7 +154,13 @@ export async function startFront({
     if (req.method === 'GET' && path === '/v1/repos') {
       return send(res, 200, { repos: repos.filter((r) => mayUse(by, r)).map((r) => ({ key: r.key, url: r.url.replace(/^[a-z+]+:\/\/([^@/]*@)?/i, '').replace(/\.git$/, ''), up: !!r.local })) });
     }
-    const named = path.match(/^\/r\/([^/]+\/[^/]+)(\/v1\/.*)$/);
+    let named = path.match(/^\/r\/([^/]+\/[^/]+)(\/v1\/.*)$/);
+    if (!named && path.startsWith('/v1/')) {
+      // No repository named: a token for exactly one means that one; else the server's default, if it has one.
+      // Docket's own client says it will pick (x-docket-asks-repo): the default is only for callers that cannot.
+      const implied = by.repos?.length === 1 ? by.repos[0] : fallback && mayUse(by, fallback) && !req.headers['x-docket-asks-repo'] ? fallback.key : null;
+      if (implied) named = [null, implied, path];
+    }
     if (!named) {
       if (!path.startsWith('/v1/')) throw new DocketError(404, 'no such endpoint');
       return send(res, 400, { error: `which repository? This ${NAME} manages ${keys.join(', ')}: ask under /r/<owner>/<name>${path} (the command line does, from the clone you are in, or with --repo)`, repos: keys });

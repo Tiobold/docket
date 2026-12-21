@@ -152,6 +152,10 @@ set both `DOCKET_GIT_COMMITTER_NAME` and `DOCKET_GIT_COMMITTER_EMAIL`.
 If `main` is protected, the App, not a person, is what you add as a bypass actor. Every holder of a key of that App
 can then push to `main`, so give the server a key of its own, and prefer an App used by nothing else.
 
+A caller that names no repository (one written for a single-repository server) is refused, unless its token is for
+exactly one repository, or the server has a default: `DOCKET_DEFAULT_REPO=<owner>/<name>`. Docket's own command line and
+MCP server never use the default; they work out the repository from the clone they run in.
+
 ## docket.json
 
 ```json
