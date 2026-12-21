@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { NAME } from './name.js';
+import { originKey } from './repokey.js';
 import { createServer } from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
@@ -41,7 +42,7 @@ export function saveConfig({ url, token, agent = null, expiresAt = null }) {
  * PKCE verifier only this process knows) for a token. agent: issue a token for that agent instead of the person.
  * open(url) opens the browser; say(text) talks to the person.
  */
-export async function browserLogin({ url, agent = null, session = false, paths = null, maxLines = null, days = null, open, say = () => {}, timeoutMs = 5 * 60_000 }) {
+export async function browserLogin({ url, agent = null, session = false, paths = null, maxLines = null, days = null, repos = null, open, say = () => {}, timeoutMs = 5 * 60_000 }) {
   const base = url.replace(/\/+$/, '');
   const verifier = randomBytes(32).toString('base64url');
   const challenge = createHash('sha256').update(verifier).digest('base64url');
@@ -63,6 +64,7 @@ export async function browserLogin({ url, agent = null, session = false, paths =
   if (paths) q.set('paths', paths.join(','));
   if (maxLines) q.set('maxLines', String(maxLines));
   if (days) q.set('days', String(days));
+  if (repos?.length) q.set('repos', repos.join(','));
   const link = `${base}/#/cli-auth?${q}`;
   say(`Opening ${base} in your browser to sign in${agent === '*' ? ' and issue a token for this agent session' : agent ? ` and issue a token for ${agent}` : ''}. If nothing opens, go to:\n${link}`);
   try { open(link); } catch { /* the link is printed */ }
@@ -84,20 +86,39 @@ export function openBrowser(link) {
 }
 
 export class ClientError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, data = null) { super(message); this.status = status; this.data = data; }
 }
 
+// What is asked of one repository, as opposed to the server (who am I, my tokens).
+const ABOUT_A_REPO = /^\/v1\/(intents|attempts|events|log|queue)(\/|\?|$)/;
+
 export class Client {
-  constructor({ url, token } = loadConfig()) {
+  /**
+   * repo: the repository to work in, as owner/name, when the server manages several. Left out, it is DOCKET_REPOSITORY,
+   * or else worked out the first time the server asks which: from the origin of the clone we are in.
+   */
+  constructor({ url, token, repo = null, cwd = process.cwd() } = loadConfig()) {
     if (!url) throw new ClientError(0, `no server: run ${NAME} login <url>, or set DOCKET_URL and DOCKET_TOKEN`);
     this.url = url.replace(/\/+$/, '');
     this.token = token;
+    this.repo = repo || process.env.DOCKET_REPOSITORY || null;
+    this.cwd = cwd;
+  }
+
+  /** The server manages several repositories and wants to know which: the one this clone is of. */
+  #pick(repos) {
+    let here = null;
+    try { here = originKey(this.cwd); } catch { /* no git here */ }
+    const mine = here && repos.find((r) => r.toLowerCase() === here.toLowerCase());
+    if (mine) return mine;
+    throw new ClientError(400, `this ${NAME} manages several repositories (${repos.join(', ')})${here ? `, and ${here}, the one you are in, is not one of them` : ''}: run this inside a clone of one, or say which with --repo <owner>/<name> or DOCKET_REPOSITORY`);
   }
 
   async call(method, path, body) {
     let res;
+    const about = ABOUT_A_REPO.test(path);
     try {
-      res = await fetch(this.url + path, {
+      res = await fetch(this.url + (about && this.repo ? `/r/${this.repo}${path}` : path), {
         method,
         headers: { ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
         body: body ? JSON.stringify(body) : undefined,
@@ -108,7 +129,11 @@ export class Client {
     const text = await res.text();
     let data;
     try { data = JSON.parse(text); } catch { data = { error: text.slice(0, 200) }; }
-    if (!res.ok) throw new ClientError(res.status, data.error ?? `HTTP ${res.status}`);
+    if (res.status === 400 && about && !this.repo && Array.isArray(data.repos)) {
+      this.repo = this.#pick(data.repos);
+      return this.call(method, path, body);
+    }
+    if (!res.ok) throw new ClientError(res.status, data.error ?? `HTTP ${res.status}`, data);
     return data;
   }
 

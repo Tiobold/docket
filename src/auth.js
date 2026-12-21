@@ -17,8 +17,13 @@ export function listTokens(dataDir) {
 }
 
 const live = (t, now = Date.now()) => !t.expiresAt || t.expiresAt > now;
-const identityOf = (t) => ({ name: t.name, kind: t.kind, owner: !!t.owner, scopes: t.scopes ?? [], paths: t.paths, maxLines: t.maxLines, tokenId: t.id, issuedBy: t.issuedBy ?? null, email: t.email ?? null, roles: t.roles ?? [], groups: t.groups ?? [] });
+const identityOf = (t) => ({ name: t.name, kind: t.kind, owner: !!t.owner, scopes: t.scopes ?? [], paths: t.paths, maxLines: t.maxLines, repos: t.repos ?? null, tokenId: t.id, issuedBy: t.issuedBy ?? null, email: t.email ?? null, roles: t.roles ?? [], groups: t.groups ?? [] });
 const DAY = 86_400_000;
+/** A token's repositories: null for every repository the server manages, else a non-empty list of owner/name keys. */
+function checkRepos(repos) {
+  if (repos === null || repos === undefined) return;
+  if (!Array.isArray(repos) || !repos.length || repos.some((r) => typeof r !== 'string' || !/^[^/\s]+\/[^/\s]+$/.test(r))) throw new Error('repos must be a non-empty list of owner/name');
+}
 
 function save(dataDir, tokens) {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -27,15 +32,16 @@ function save(dataDir, tokens) {
   renameSync(tmp, file(dataDir));
 }
 
-export function addToken(dataDir, { name, kind, paths = null, maxLines = null, owner = false, now = Date.now() }) {
+export function addToken(dataDir, { name, kind, paths = null, maxLines = null, repos = null, owner = false, now = Date.now() }) {
   if (!NAME.test(name ?? '')) throw new Error(`"${name}" is not a usable name: letters, digits, dot, dash, underscore`);
   if (!['agent', 'human'].includes(kind)) throw new Error('kind is agent or human');
   if (paths && (!Array.isArray(paths) || !paths.length)) throw new Error('paths must be a non-empty list of globs');
   if (maxLines !== null && !(Number(maxLines) > 0)) throw new Error('maxLines must be a positive number');
   if (owner && kind !== 'human') throw new Error('only a human can be an owner');
+  checkRepos(repos);
   const token = `dk_${randomBytes(24).toString('base64url')}`;
   const tokens = listTokens(dataDir).filter((t) => t.name !== name);
-  tokens.push({ id: randomBytes(4).toString('hex'), name, kind, owner: !!owner, hash: hash(token), paths: paths ?? null, maxLines: maxLines === null ? null : Number(maxLines), createdAt: now, issuedBy: 'server' });
+  tokens.push({ id: randomBytes(4).toString('hex'), name, kind, owner: !!owner, hash: hash(token), paths: paths ?? null, maxLines: maxLines === null ? null : Number(maxLines), ...(repos ? { repos } : {}), createdAt: now, issuedBy: 'server' });
   save(dataDir, tokens);
   return { name, kind, owner: !!owner, token };
 }
@@ -44,24 +50,25 @@ export function addToken(dataDir, { name, kind, paths = null, maxLines = null, o
  * Issue a token on someone's behalf, from the page or the CLI sign-in: never replaces another token, always expires,
  * and records who issued it. An agent name belongs to whoever first issued it (owners may issue for any agent).
  */
-export function checkGrant(dataDir, { name, kind, paths = null, maxLines = null, days = 30, issuedBy, issuerIsOwner = false, now = Date.now() }) {
+export function checkGrant(dataDir, { name, kind, paths = null, maxLines = null, repos = null, days = 30, issuedBy, issuerIsOwner = false, now = Date.now() }) {
   if (!NAME.test(name ?? '')) throw new Error(`"${name}" is not a usable name: letters, digits, dot, dash, underscore`);
   if (!['agent', 'human'].includes(kind)) throw new Error('kind is agent or human');
   if (paths && (!Array.isArray(paths) || !paths.length)) throw new Error('paths must be a non-empty list of globs');
   if (maxLines !== null && !(Number(maxLines) > 0)) throw new Error('maxLines must be a positive number');
   if (!(Number(days) > 0 && Number(days) <= 365)) throw new Error('a token lasts between 1 and 365 days');
+  checkRepos(repos);
   const same = listTokens(dataDir).filter((t) => live(t, now)).filter((t) => t.name === name);
   if (same.some((t) => t.kind !== kind)) throw new Error(`${name} is already used by ${same[0].kind === 'agent' ? 'an agent' : 'a person'}`);
   if (kind === 'agent' && !issuerIsOwner && same.some((t) => t.issuedBy !== issuedBy)) throw new Error(`the agent ${name} belongs to ${same[0].issuedBy}: pick another name`);
 }
 
-export function issueToken(dataDir, { name, kind, owner = false, paths = null, maxLines = null, days = 30, issuedBy, issuerIsOwner = false, label = '', email = null, roles = [], groups = [], now = Date.now() }) {
-  checkGrant(dataDir, { name, kind, paths, maxLines, days, issuedBy, issuerIsOwner, now });
+export function issueToken(dataDir, { name, kind, owner = false, paths = null, maxLines = null, repos = null, days = 30, issuedBy, issuerIsOwner = false, label = '', email = null, roles = [], groups = [], now = Date.now() }) {
+  checkGrant(dataDir, { name, kind, paths, maxLines, repos, days, issuedBy, issuerIsOwner, now });
   const token = `dk_${randomBytes(24).toString('base64url')}`;
   const entry = {
     id: randomBytes(4).toString('hex'), name, kind, owner: !!owner && kind === 'human', hash: hash(token), paths: paths ?? null,
     maxLines: maxLines === null ? null : Number(maxLines), createdAt: now, expiresAt: now + Math.round(Number(days) * DAY), issuedBy, label: String(label).slice(0, 100), email,
-    ...(kind === 'human' ? { roles, groups } : {}),
+    ...(kind === 'human' ? { roles, groups } : {}), ...(repos ? { repos } : {}),
   };
   save(dataDir, [...listTokens(dataDir), entry]);
   const { hash: _h, ...shown } = entry;

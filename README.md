@@ -57,8 +57,8 @@ Node 20+ and git 2.38+. No dependencies.
 The full decision flow, the parts, attempt states, agent sign-in and GitHub Actions are in
 [docs/architecture.md](docs/architecture.md).
 
-One `docket serve` per repository, on any machine that can push to it. It keeps a bare mirror, runs the queue, and
-pushes merges, branches and its own state to the remote. The remote can be GitHub, GitLab, or any git host:
+`docket serve <git-url>` runs on any machine that can push to the repository. It keeps a bare mirror, runs the queue, and
+pushes merges, branches and its own state to the remote. One server can also manage [several repositories](#several-repositories). The remote can be GitHub, GitLab, or any git host:
 docket needs a git URL and push access, nothing else. See [deploy/HETZNER.md](deploy/HETZNER.md) for a complete setup
 on a small VPS with Docker and automatic HTTPS.
 
@@ -76,6 +76,38 @@ seeing any other history. They also get the intent: `DOCKET_INTENT`, `DOCKET_INT
 `DOCKET_INTENT_DESCRIPTION`, so a check can hold the change to the spec the intent states. In the Docker image they run as an unprivileged user who cannot read the data directory or the
 server's process. Anything a check leaves running is killed when it exits. They still have the network and the CPU,
 so give the box nothing else worth stealing.
+
+### Several repositories
+
+Give `docket serve` more than one URL (or `DOCKET_REPOS`, separated by spaces or commas) and one server manages them
+all:
+
+```sh
+docket serve https://github.com/acme/api.git https://github.com/acme/web.git
+```
+
+People sign in once and hold one token; the review page opens on what waits for a person in any repository, with a
+page for each. Nothing changes in how a repository is judged: each has its own `docket.json`, queue, log and state
+under its own `refs/docket/*`.
+
+- **One worker per repository.** The process you start is a front: it signs people in, holds the tokens, serves the
+  page, and passes each request to that repository's worker, a child process with its own mirror, queue and checks. So
+  each repository still has exactly one writer, a long check in one does not hold up another, and a worker that dies is
+  started again without the others noticing. Workers listen on the machine itself and answer nobody but the front.
+- **Which repository.** Requests about work name it: `/r/<owner>/<name>/v1/...`, where owner and name are the last two
+  parts of the URL. The command line and the MCP server take it from the `origin` of the clone they run in; outside a
+  clone, say `--repo <owner>/<name>` or set `DOCKET_REPOSITORY`.
+- **Tokens.** A token works in every repository unless it is limited: `docket token add <name> --agent --repos
+  acme/api`, `docket login <url> --agent <name> --repos acme/api`, or the Repositories field on the Tokens page.
+- **GitHub App.** Each worker asks for its own installation token, limited to its repository. Install the App on each
+  one. `DOCKET_GITHUB_REPO` names a single repository, so leave it unset.
+- **Data.** `tokens.json` and `people.json` stay at the top of the data directory; each repository gets
+  `repos/<owner>__<name>/`. A data directory that served one repository is taken over as it is when that repository is
+  among the several: its mirror moves to its worker's folder, and tokens keep working.
+- **The same for everyone.** Owners, single sign-on rules, the Slack webhook and the check environment are the
+  server's, so they apply to every repository. Who must approve what is still each repository's `docket.json`.
+
+A server with one repository behaves as before, and also answers under `/r/<owner>/<name>/`.
 
 ### As a GitHub App
 
@@ -367,13 +399,19 @@ All under `/v1/`, with `Authorization: Bearer <token>`, JSON in and out.
 | `POST /v1/attempts/:id/submit` · `/approve` · `/reject` · `/abandon` | |
 | `GET /v1/events?after=<seq>&wait=<s>&attempt=<id>` | long-poll for what happened |
 | `GET /v1/queue` · `GET /v1/log` | |
-| `GET /v1/tokens` · `POST /v1/tokens` · `POST /v1/tokens/:id/revoke` | people: tokens they issued (owners: all), issue an agent token (`name`, `paths`, `maxLines`, `days`) |
+| `GET /v1/tokens` · `POST /v1/tokens` · `POST /v1/tokens/:id/revoke` | people: tokens they issued (owners: all), issue an agent token (`name`, `paths`, `maxLines`, `days`, `repos`) |
 | `GET /v1/auth-methods` | no token needed: is single sign-on on |
+| `GET /v1/repos` | with several repositories: the ones this token may use. Everything about work is then under `/r/<owner>/<name>/v1/...` |
 
 ## Honest limits
 
-- One server per repository, one merge at a time. That is a feature for correctness, and a limit for throughput: a
+- One queue per repository, one merge at a time. That is a feature for correctness, and a limit for throughput: a
   slow test suite is the queue's speed.
+- With several repositories, the workers share one machine and one check user. A check in one repository cannot read
+  the server's tokens or keys, but it is not walled off from another repository's check running at the same moment.
+  Put repositories that must not trust each other on separate servers.
+- With several repositories, tokens being issued and revoked are written to the server's output, not to a repository's
+  log.
 - If the server's account must pass branch protection to push, give it a bypass. Otherwise every merge fails with the
   remote's reason. Docket does not loop on a refused push.
 - Conflict detection is git's: textual. Two attempts that each pass alone and break together are caught because the

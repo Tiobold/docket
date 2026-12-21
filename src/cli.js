@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { Client, ClientError, saveConfig, loadConfig, browserLogin, openBrowser } from './client.js';
 import { addToken, listTokens, removeToken, setOwner, setScope } from './auth.js';
 import { startServer, describe, readConfig } from './server.js';
+import { startFront } from './front.js';
 import { serveMcp } from './mcp.js';
 import { NAME } from './name.js';
 
@@ -18,7 +19,7 @@ back to the agent. Every step lands in an append-only log in the repository.
 Agents and people (DOCKET_URL and DOCKET_TOKEN, or ${NAME} login):
   ${NAME} login <url>                  sign in in the browser; a token for you is issued and saved
   ${NAME} login <url> <token>          or save a token you were given
-  ${NAME} login <url> --agent <name> [--paths 'src/**'] [--max-lines 400] [--days 30]
+  ${NAME} login <url> --agent <name> [--paths 'src/**'] [--max-lines 400] [--days 30] [--repos owner/name,...]
                                        issue a token for an agent on this machine (you approve it in the browser)
   ${NAME} mcp [--paths ..] [--max-lines N]
                                        MCP server for an agent session: it signs itself in through your single
@@ -40,11 +41,14 @@ Agents and people (DOCKET_URL and DOCKET_TOKEN, or ${NAME} login):
   ${NAME} log [--limit 50]
   ${NAME} mcp                          an MCP server on stdio, for agents (DOCKET_TOKEN: a remote agent's token)
 
-The server (one per repository):
-  ${NAME} serve <git-url> [--port 8788] [--host 127.0.0.1] [--data ./docket-data] [--every 5]
+The server:
+  ${NAME} serve <git-url> [<git-url> ...] [--port 8788] [--host 127.0.0.1] [--data ./docket-data] [--every 5]
+      one URL: this process serves that repository. Several (or DOCKET_REPOS): one server for all of them, with one
+      sign-in and one set of tokens, and a worker process per repository. People and agents then work in the
+      repository their clone is of; elsewhere, add --repo <owner>/<name> or set DOCKET_REPOSITORY.
       the git token goes in DOCKET_GIT_TOKEN, never in the URL; or run as a GitHub App:
       DOCKET_GITHUB_APP_ID and DOCKET_GITHUB_APP_PRIVATE_KEY_FILE (installation tokens, renewed automatically)
-  ${NAME} token add <name> --agent|--human|--owner [--paths 'src/**'] [--max-lines 400]
+  ${NAME} token add <name> --agent|--human|--owner [--paths 'src/**'] [--max-lines 400] [--repos owner/name,...]
   ${NAME} token owner <name> [--off]   an owner is a human who may approve their own work (recorded as such)
   ${NAME} token scope <agent> approve-for [--off]
                                        let an agent carry a person's approval (approve with onBehalfOf)
@@ -68,7 +72,7 @@ function parse(argv) {
   }
   return { args, flags };
 }
-const BOOL = new Set(['json', 'no-browser', 'agent', 'human', 'owner', 'off', 'wait', 'help', 'switch', 'force']);
+const BOOL = new Set(['json', 'no-browser', 'agent', 'human', 'owner', 'off', 'wait', 'help', 'switch', 'force', 'worker']);
 const list = (s) => (typeof s === 'string' ? s.split(',').map((x) => x.trim()).filter(Boolean) : null);
 
 const when = (ms) => (ms ? new Date(ms).toISOString().replace('T', ' ').slice(0, 16) : '');
@@ -141,16 +145,32 @@ export async function main(argv, { out = (s) => process.stdout.write(s + '\n'), 
     const dataDir = resolve(flags.data ?? process.env.DOCKET_DATA ?? `./${NAME}-data`);
 
     if (cmd === 'serve') {
-      const url = rest[0] ?? process.env.DOCKET_REPO ?? readConfig(dataDir)?.url;
-      const s = await startServer({
-        dataDir, url,
+      // One repository: this process serves it. Several: this process stands in front of one worker each (front.js).
+      const saved = readConfig(dataDir);
+      const fromEnv = (process.env.DOCKET_REPOS ?? '').split(/[\s,]+/).filter(Boolean);
+      const urls = rest.length ? rest : fromEnv.length ? fromEnv : process.env.DOCKET_REPO ? [process.env.DOCKET_REPO] : saved?.repos ?? (saved?.url ? [saved.url] : []);
+      const common = {
+        dataDir,
         port: Number(flags.port ?? process.env.PORT ?? 8788),
         host: flags.host ?? process.env.DOCKET_HOST ?? '127.0.0.1',
-        everyMs: Number(flags.every ?? 5) * 1000,
-        log: (line) => out(`${new Date().toISOString()} ${line}`),
-      });
-      out(`${NAME} ${VERSION} serving ${readConfig(dataDir).url} on ${s.url} (data in ${dataDir})`);
-      if (!listTokens(dataDir).length) out(`no tokens yet: ${NAME} token add <name> --human`);
+        everyMs: Number(flags.every ?? process.env.DOCKET_EVERY ?? 5) * 1000,
+      };
+      let s;
+      if (flags.worker) {
+        const worker = { secret: process.env.DOCKET_WORKER_SECRET, key: process.env.DOCKET_WORKER_KEY };
+        if (!worker.secret || !worker.key || !process.env.DOCKET_AUTH_DATA) throw new ClientError(0, `--worker is how ${NAME} serve starts one repository of several: it is not run by hand`);
+        delete process.env.DOCKET_WORKER_SECRET;
+        s = await startServer({ ...common, url: urls[0], authDir: process.env.DOCKET_AUTH_DATA, worker, log: out });
+        out(`@@worker-ready ${s.url}`);
+      } else if (urls.length > 1) {
+        s = await startFront({ ...common, urls, log: (line) => out(`${new Date().toISOString()} ${line}`) });
+        out(`${NAME} ${VERSION} serving ${s.repos.map((r) => r.key).join(', ')} on ${s.url} (data in ${dataDir})`);
+        for (const r of s.repos) if (!r.up()) out(`${r.key} did not start: see its lines above; ${NAME} keeps trying`);
+      } else {
+        s = await startServer({ ...common, url: urls[0], log: (line) => out(`${new Date().toISOString()} ${line}`) });
+        out(`${NAME} ${VERSION} serving ${readConfig(dataDir).url} on ${s.url} (data in ${dataDir})`);
+      }
+      if (!flags.worker && !listTokens(dataDir).length) out(`no tokens yet: ${NAME} token add <name> --human`);
       const bye = async () => { await s.stop(); process.exit(0); };
       process.on('SIGINT', bye);
       process.on('SIGTERM', bye);
@@ -162,7 +182,7 @@ export async function main(argv, { out = (s) => process.stdout.write(s + '\n'), 
       if (sub === 'add') {
         const kind = flags.human || flags.owner ? 'human' : flags.agent ? 'agent' : null;
         if (!kind) throw new ClientError(0, `say who it is for: ${NAME} token add ${name ?? '<name>'} --agent, --human or --owner`);
-        const t = addToken(dataDir, { name, kind, owner: !!flags.owner, paths: list(flags.paths), maxLines: flags['max-lines'] ?? null });
+        const t = addToken(dataDir, { name, kind, owner: !!flags.owner, paths: list(flags.paths), maxLines: flags['max-lines'] ?? null, repos: list(flags.repos) });
         show(t, () => { out(`${t.owner ? 'owner' : t.kind} token for ${t.name} (shown once, keep it secret):`); out(t.token); });
         return 0;
       }
@@ -178,7 +198,7 @@ export async function main(argv, { out = (s) => process.stdout.write(s + '\n'), 
       }
       if (sub === 'ls') {
         const ts = listTokens(dataDir).map(({ hash, ...t }) => t);
-        show(ts, () => { if (!ts.length) out('no tokens'); for (const t of ts) out(`${t.name.padEnd(20)} ${(t.owner ? 'owner' : t.kind).padEnd(6)} ${t.paths ? `paths ${t.paths.join(',')}` : 'all paths'}${t.maxLines ? `, max ${t.maxLines} lines` : ''}${t.scopes?.length ? `, may ${t.scopes.join(', ')}` : ''}`); });
+        show(ts, () => { if (!ts.length) out('no tokens'); for (const t of ts) out(`${t.name.padEnd(20)} ${(t.owner ? 'owner' : t.kind).padEnd(6)} ${t.paths ? `paths ${t.paths.join(',')}` : 'all paths'}${t.maxLines ? `, max ${t.maxLines} lines` : ''}${t.repos ? `, in ${t.repos.join(',')}` : ''}${t.scopes?.length ? `, may ${t.scopes.join(', ')}` : ''}`); });
         return 0;
       }
       if (sub === 'rm') { const n = removeToken(dataDir, name); out(n ? `removed ${name}` : `no token called ${name}`); return n ? 0 : 1; }
@@ -206,7 +226,7 @@ export async function main(argv, { out = (s) => process.stdout.write(s + '\n'), 
         return 0;
       }
       const t = await browserLogin({
-        url, agent, paths: list(flags.paths), maxLines: flags['max-lines'] ?? null, days: flags.days ?? null,
+        url, agent, paths: list(flags.paths), maxLines: flags['max-lines'] ?? null, days: flags.days ?? null, repos: list(flags.repos),
         open: flags['no-browser'] ? () => {} : openBrowser, say: err,
       });
       const p = saveConfig({ url, token: t.token, agent, expiresAt: t.expiresAt });
@@ -217,10 +237,10 @@ export async function main(argv, { out = (s) => process.stdout.write(s + '\n'), 
       return 0;
     }
 
-    const c = new Client(loadConfig());
+    const c = new Client({ ...loadConfig(), repo: typeof flags.repo === 'string' ? flags.repo : null });
     const need = (x, what) => { if (!x) throw new ClientError(0, `which ${what}? ${NAME} help`); return x; };
     switch (cmd) {
-      case 'whoami': { const me = await c.whoami(); show(me, () => out(`${me.name} (${me.owner ? 'owner' : me.kind}) on ${me.repo}${me.paths ? `, paths ${me.paths.join(', ')}` : ''}`)); return 0; }
+      case 'whoami': { const me = await c.whoami(); show(me, () => out(`${me.name} (${me.owner ? 'owner' : me.kind}) on ${me.repos?.length > 1 ? me.repos.join(', ') : me.repo}${me.paths ? `, paths ${me.paths.join(', ')}` : ''}`)); return 0; }
       case 'file': {
         const i = await c.file({ title: need(rest.join(' '), 'title'), description: flags.description, paths: list(flags.paths), base: flags.base });
         show(i, () => { printIntent(i, out); out(`start it: ${NAME} start ${i.id}`); });

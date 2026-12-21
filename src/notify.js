@@ -5,10 +5,10 @@
 const DEFAULT_EVENTS = ['awaiting-approval', 'merged', 'rejected', 'reverted'];
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-export function messageFor(e, { engine, publicUrl }) {
+export function messageFor(e, { engine, publicUrl, pagePath = '' }) {
   const intent = e.intent ? engine.intent(e.intent) : null;
   const what = esc(intent?.title ?? `intent ${e.intent}`);
-  const link = (label) => (publicUrl && e.attempt ? `<${publicUrl.replace(/\/+$/, '')}/#/attempt/${e.attempt}|${esc(label)}>` : esc(label));
+  const link = (label) => (publicUrl && e.attempt ? `<${publicUrl.replace(/\/+$/, '')}/#${pagePath}/attempt/${e.attempt}|${esc(label)}>` : esc(label));
   const by = e.agent ? ` by ${esc(e.agent)}` : '';
   switch (e.type) {
     case 'awaiting-approval': return `:raised_hand: *${what}* needs a person: attempt ${e.attempt}${by} passed its checks. Why: ${esc((e.because ?? []).slice(0, 3).join(', '))}. ${link('Review it')}`;
@@ -21,13 +21,13 @@ export function messageFor(e, { engine, publicUrl }) {
   }
 }
 
-export function makeNotifier({ webhook, publicUrl, events, engine, log = () => {} }) {
+export function makeNotifier({ webhook, publicUrl, events, engine, log = () => {}, pagePath = '' }) {
   if (!webhook) return () => {};
   const wanted = new Set(events ? String(events).split(',').map((s) => s.trim()).filter(Boolean) : DEFAULT_EVENTS);
   return (e) => {
     if (!wanted.has(e.type)) return;
     let text;
-    try { text = messageFor(e, { engine, publicUrl }); } catch { return; }
+    try { text = messageFor(e, { engine, publicUrl, pagePath }); } catch { return; }
     if (!text) return;
     fetch(webhook, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(5000) })
       .then((r) => { if (!r.ok) log(`slack: webhook answered ${r.status}`); })
